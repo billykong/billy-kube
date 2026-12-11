@@ -4,7 +4,7 @@ Share one batch grid between research teams so that idle capacity gets used, urg
 
 Requirements and status: [docs/prd/projects/k1-research-compute-grid.md](../../docs/prd/projects/k1-research-compute-grid.md).
 
-**Status:** milestone 1 (grid and queues) done. Priority and preemption (M2), fair sharing and gang admission (M3) and the measured comparison (M4) are next.
+**Status:** milestone 1 (grid and queues) done. That part is plumbing: it shows the grid behaves as configured. What K1 is for is answering three decision questions (should teams lend idle quota, what does urgent work cost, does fair sharing stop the loudest team) from recorded runs; see the PRD. Next is the measurement harness (M2).
 
 ## Hypothesis
 
@@ -38,7 +38,7 @@ Kueue and KWOK release files are downloaded once to `~/.cache/billy-kube` and ch
 | futures | 2000 | 1600 | 3600 |
 | options | 2000 | 1600 | 3600 |
 
-The three nominal quotas add up to the 6400 CPUs of the simulated CPU nodes; memory is 4 GiB per CPU. GPU quotas (`sim-gpu`) are 32, 32 and 64 GPUs, each able to borrow 32. Flavors are tried in order, so CPU-only jobs land on `sim-cpu` and GPU jobs on `sim-gpu`; only pods that select `billy-kube/pool=grid-real` can use the `real` flavor. No preemption yet: a team can't take back what it lent until M2.
+The three nominal quotas add up to the 6400 CPUs of the simulated CPU nodes; memory is 4 GiB per CPU. GPU quotas (`sim-gpu`) are 32, 32 and 64 GPUs, each able to borrow 32. Flavors are tried in order, so CPU-only jobs land on `sim-cpu` and GPU jobs on `sim-gpu`; only pods that select `billy-kube/pool=grid-real` can use the `real` flavor. No preemption yet: a team can't take back what it lent until reclaim is added for Q1 (M3).
 
 ## Running it
 

@@ -23,7 +23,7 @@ This track runs after the agentic-systems track's projects 1-4 (see billy-notes 
 | 2 | P03 | Default CNI vs Cilium eBPF compared on bare metal, same-node and cross-node, with datapath checks |
 | 3 | P02 | NIC checked; working Multus secondary interface on kind; SR-IOV writeup (real or mocked) |
 | 4 | P04 | Design doc citing P01 and P03 results |
-| K1 | Research compute grid | All K1 **Must** requirements done; per-configuration results from the same trace in `results/`; README and blog post |
+| K1 | Research compute grid | All K1 **Must** requirements done; the three decision questions answered from recorded runs in `results/`; README and blog post |
 | 5 | Publication | Blog posts per project; reusable notes in billy-notes |
 
 ## Milestones
@@ -37,11 +37,11 @@ This track runs after the agentic-systems track's projects 1-4 (see billy-notes 
 
 ### K1: Research compute grid
 1. **Done** (2026-11-24, WSL2). Grid and queues: kind + pinned Kueue + KWOK grid; three team ClusterQueues in a cohort with borrowing; queue-name admission policy; `make k1-verify`.
-2. **Next.** Priority and preemption: priority classes, reclaim of lent quota, urgent preemption within a team, preempted work recorded.
-3. Fair sharing (weighted, and usage-decay admission) and all-or-nothing admission for multi-worker jobs, with the default-scheduler deadlock shown.
-4. Load generator and measurement: seeded trace, five configurations, 3+ seeds each, summariser.
-5. Real workload: ITCH parameter-sweep backtest on the real worker.
-6. Writeup: results, takeaways, blog post.
+2. **Next.** Measurement harness: seeded trace generator, metrics derived from API timestamps (tested on known answers), and a check that fails a run whose policy didn't apply.
+3. Configurations under test, each added when a question needs it: priority classes, reclaim by preemption, urgent preemption vs a reserved slice, fair sharing and admission fair sharing, a no-Kueue baseline.
+4. Experiments: the three decision questions (lend idle quota? cost of urgent work? does fair sharing stop the loudest team?), 3+ seeds and a swept trace parameter each, results written against predictions.
+5. Real workload: ITCH parameter-sweep backtest on the real worker, to check the simulated job shapes.
+6. Writeup: answers to the three questions; blog post arguing that a grid's fairness is measured, not configured.
 
 ### LF: Linux fundamentals
 1. CPU affinity: `taskset` pinned vs free-floating, under noise.
