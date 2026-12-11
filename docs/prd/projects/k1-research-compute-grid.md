@@ -1,0 +1,152 @@
+# K1 - Research compute grid
+
+**Goal:** answer three questions a platform team has to settle before several research teams share one batch grid. Each question has a measured answer and names the setting it decides. The grid (Kueue, a KWOK-simulated grid of hundreds of nodes, and one real kind worker) is how the questions get answered. It isn't the result.
+
+**The idea the write-up argues:** a shared grid's fairness is something you measure, not something you configure. The same quota settings can be fair under one workload and unfair under another, so "we turned on fair sharing" isn't evidence. A per-team queue-wait distribution from a replayed trace is.
+
+This is the first of the "Kubernetes for trading firms" projects (billy-notes `career/low-latency-trading-roadmap.md`). Trading firms mostly keep the hot path off Kubernetes, but research compute (backtests, simulations, training) is a common Kubernetes workload there, and researcher turnaround is what the platform is judged on.
+
+Implementation and findings: [projects/k1-research-grid/](../../../projects/k1-research-grid/README.md).
+
+## What counts as a result
+
+- **A result** is a measured answer to one of the decision questions below, from recorded runs of a stated trace, together with a check that the policy under test really applied (K1-34). A null result counts too. "Borrowing changed nothing for this trace" is a finding if the runs show why.
+- **Not a result:** Kueue behaving as its documentation says. Milestone 1 (quotas hold, borrowing stops at its limit, unqueued jobs are rejected) is plumbing. It's needed so the experiments can be trusted, but it isn't what K1 shows.
+- **Every answer depends on the trace.** Each question names the trace parameter most likely to flip its answer, and that parameter is swept (K1-35). A conclusion that holds for only one value of it is reported that way.
+
+## Decision questions
+
+Each question gives the decision it informs, the configurations compared, the metric that answers it, a prediction made before any run, and what would surprise us. Predictions are written down now so the results can contradict them.
+
+### Q1. Should teams lend idle quota to each other?
+
+- **Decision:** turn on cohort borrowing or not; if so, set `borrowingLimit` and whether the lender may take quota back by preemption.
+- **Compare:** strict per-team quotas; borrowing with no reclaim; borrowing with reclaim by preemption (`reclaimWithinCohort`).
+- **Answered by:** grid utilisation against the **lending** team's p99 queue wait, both from the same runs. Plus, for reclaim, CPU-hours of borrowed work thrown away.
+- **Swept:** run time of the borrower's jobs (minutes to hours).
+- **Prediction:** borrowing raises utilisation by 15-30% on a bursty trace. Without reclaim, the lender's p99 wait grows to roughly the borrower's job length. With reclaim it stays close to the strict-quota baseline, and the cost moves to thrown-away borrowed work.
+- **Would surprise us:** the lender's p99 wait rising noticeably *even with* reclaim; or a small utilisation gain because the teams' idle periods rarely overlap with others' bursts. Either would argue for strict quotas plus a shared backfill pool instead of borrowing.
+
+### Q2. What does urgent work cost, and who should pay for it?
+
+- **Decision:** give the "pre-open urgent" tier a reserved slice of quota, or let it preempt ordinary research when it arrives.
+- **Compare:** a reserved slice for urgent work (idle when there's none); urgent preempting lower priority within the team (`withinClusterQueue: LowerPriority`); urgent with no special treatment (baseline).
+- **Answered by:** urgent jobs' p99 time to admission, against the cost of each option in the same unit, CPU-hours: idle reserved capacity for the slice, thrown-away work for preemption.
+- **Swept:** run time of the jobs that get preempted, and how often urgent work arrives.
+- **Prediction:** preemption is cheaper when ordinary jobs are short, and the reserved slice is cheaper once they run for hours. Both meet a "seconds to admission" target.
+- **Would surprise us:** preemption costing more than the slice even with short jobs (for example because one urgent job evicts many small ones); or admission taking more than seconds under preemption.
+
+### Q3. Does fair sharing stop the loudest team from winning?
+
+- **Decision:** which fairness mechanism to run (none, weighted fair sharing, or usage-decay admission fair sharing, Slurm-style), and whether the simpler one is enough.
+- **Compare:** default scheduler with no Kueue; strict quotas; borrowing with fair sharing; borrowing with admission fair sharing. One team submits 10x more jobs than the others, and one team runs few, long jobs.
+- **Answered by:** each team's share of the grid against its entitlement over time (and Jain's index over a window), plus each team's p99 queue wait.
+- **Swept:** the loud team's submission rate, and the quiet team's job length.
+- **Prediction:** with no Kueue, the loud team's share follows its submission rate. Fair sharing holds shares close to entitlement at any moment but under-serves the team with long jobs. Admission fair sharing corrects that over a window of hours.
+- **Would surprise us:** plain fair sharing being as good as admission fair sharing for every swept value. That would make the more complex mechanism not worth running.
+
+## Model
+
+| Thing | In K1 |
+| --- | --- |
+| Teams | `equities`, `futures`, `options`: one namespace and one LocalQueue each |
+| Grid | One cohort, `research`, with one ClusterQueue per team |
+| Capacity | ResourceFlavors: `sim-cpu` and `sim-gpu` (KWOK nodes, the scale grid) and `real` (kind worker, runs real containers) |
+| Jobs | Kubernetes Jobs (Indexed for sweeps); simulated jobs carry their run time as a KWOK annotation |
+| Priority | WorkloadPriorityClasses: `pre-open-urgent` > `research` > `backfill` |
+
+## User stories
+
+- As a **platform lead**, I can say whether to turn on borrowing, how to serve urgent work, and which fairness mechanism to run, and point at the runs that back each answer.
+- As a **researcher**, I submit to my team's queue and my job either runs or waits with a reason I can see; it never fails just because the grid is busy.
+- As a **reviewer**, every number in the README comes from a recorded run tied to a commit, with a check that the policy it claims to test applied.
+
+## Functional requirements
+
+### M1. Grid and queues (plumbing)
+
+| ID | Requirement | Priority | Status |
+| --- | --- | --- | --- |
+| K1-01 | `make k1-up` creates a kind cluster (`cluster/kind/grid.yaml`) and installs pinned Kueue and KWOK; `make k1-down` deletes it. | Must | **Done**: `scripts/up.sh`, about 1.5-3.5 min from scratch; validated 2026-11-24 by `make k1-verify` (17/17, three runs on a rebuilt cluster, WSL2), checks `kueue-ready`, `kwok-ready` |
+| K1-02 | KWOK simulates a configurable grid (`K1_CPU_NODES`, `K1_GPU_NODES`; default 200 CPU nodes and 16 GPU nodes), labelled and tainted so only grid workloads land on them. | Must | **Done**: `scripts/nodes.sh`; check `kwok-nodes`, plus `no-daemonsets-on-fake-nodes` |
+| K1-03 | Simulated pods complete after the duration in their `pod-complete.stage.kwok.x-k8s.io/delay` annotation, so jobs have run times without using CPU. | Must | **Done**: `manifests/kwok-stages.yaml`; check `sim-run-time` (15 s asked, 15 s run) |
+| K1-04 | Three team namespaces, each with a LocalQueue pointing at its team's ClusterQueue; the three ClusterQueues share the `research` cohort, with nominal quotas for `cpu`, `memory` and `nvidia.com/gpu`. | Must | **Done**: `manifests/cluster-queues.yaml`, `teams.yaml`; checks `queues-active`, `team-job-admitted` x3 |
+| K1-05 | A team can borrow idle quota from the cohort up to a `borrowingLimit`; a job that would exceed it waits. | Must | **Done**: checks `borrow-idle-quota` (800 CPU borrowed), `owner-uses-own-quota`, `borrowing-limit-holds` (Kueue: 128 more CPU needed) |
+| K1-06 | A Job in a team namespace without a queue name is rejected at admission (ValidatingAdmissionPolicy), so nothing bypasses the quotas. Negative and positive control. | Must | **Done**: `manifests/queue-policy.yaml`; checks `policy-rejects-unqueued-job`, `policy-rejects-bare-pod` (as cluster admin), `policy-ignores-other-namespaces` |
+| K1-07 | `make k1-verify` checks the above on a running cluster and prints one `check=... result=pass/fail` line per check. | Must | **Done**: `scripts/verify.sh`, output in `results/verify-*.txt` |
+| K1-08 | The `real` flavor maps to a kind worker, so a small job runs a real container through the same queues. | Should | **Done**: check `real-job-on-real-flavor` (busybox on the kind worker through the `futures` queue) |
+
+### M2. Measurement harness
+
+Built before any new policy, so the first comparison (strict quotas against borrowing, Q1) can run as soon as it exists.
+
+| ID | Requirement | Priority | Status |
+| --- | --- | --- | --- |
+| K1-30 | A load generator submits jobs per team from a seeded trace (arrival rate, size and run-time distributions per team, a loud team, an urgent stream). The trace parameters and seed are saved with the results. | Must | Planned |
+| K1-31 | Per run, derived by script from the API objects' timestamps (not from dashboards): queue wait p50/p99/max per team and priority, utilisation over time, each team's share against entitlement over time and Jain's index, CPU-hours thrown away by preemption, CPU-hours of reserved capacity left idle, jobs completed. | Must | Planned |
+| K1-34 | A run fails if the policy it claims to test didn't apply: no workload borrowed in a borrowing run, no eviction in a preemption run, shares unchanged when fair sharing is on (LAB-15). | Must | Planned |
+| K1-36 | The metric scripts are tested on a hand-made set of workloads whose answers are known (for example one job waiting exactly 60 s), so a wrong metric fails a test, not a conclusion. | Must | Planned |
+
+### M3. Configurations under test
+
+Each configuration is added when a question needs it, not as a feature in its own right.
+
+| ID | Requirement | For | Priority | Status |
+| --- | --- | --- | --- | --- |
+| K1-10 | WorkloadPriorityClasses `pre-open-urgent`, `research` and `backfill`. | Q2 | Must | Planned |
+| K1-11 | Reclaim of lent quota by preempting the borrower (`reclaimWithinCohort`), with reclaim time recorded. | Q1 | Must | Planned |
+| K1-12 | Urgent work preempts lower priority within a team (`withinClusterQueue: LowerPriority`). | Q2 | Must | Planned |
+| K1-13 | A reserved slice for urgent work, as an alternative to K1-12. | Q2 | Must | Planned |
+| K1-14 | Preempted jobs requeue and complete; none are lost (checked per run). | Q1, Q2 | Must | Planned |
+| K1-20 | Fair sharing across the cohort with per-team weights. | Q3 | Must | Planned |
+| K1-21 | Usage-decay admission fair sharing (`admissionFairSharing`). | Q3 | Must | Planned |
+| K1-37 | A configuration with no Kueue (default scheduler) for the same trace. | Q3 | Must | Planned |
+
+### M4. Experiments
+
+| ID | Requirement | Priority | Status |
+| --- | --- | --- | --- |
+| K1-32 | Each question's configurations run against the same trace, one change at a time (NFR-13). | Must | Planned |
+| K1-33 | Each configuration runs 3 or more times with different seeds; results are medians with spread (NFR-11). | Must | Planned |
+| K1-35 | Each question's swept parameter is run at 3 or more values, so the write-up can say where the answer flips, if it does. | Must | Planned |
+| K1-38 | Each question's result is written next to its prediction, saying whether the prediction held. | Must | Planned |
+
+### M5. Real workload
+
+| ID | Requirement | Priority | Status |
+| --- | --- | --- | --- |
+| K1-40 | A parameter-sweep backtest (Indexed Job) over a slice of the public Nasdaq ITCH 5.0 sample file runs on the `real` flavor through a team queue, to check the simulated job shapes against a real one. | Should | Planned |
+| K1-41 | When the C++ order book exists, the backtest uses it. | Could | Planned |
+| K1-22 | Multi-worker jobs (JobSet) admitted all-or-nothing (`waitForPodsReady`), with the default scheduler's partial-allocation deadlock shown. Known behaviour, so a demonstration, not a question. | Could | Planned |
+
+### M6. Writeup
+
+| ID | Requirement | Priority | Status |
+| --- | --- | --- | --- |
+| K1-50 | Project README: the three questions, predictions, method, results against predictions, caveats, and the decision each result supports (NFR-60). | Must | Planned |
+| K1-51 | Blog post arguing that a shared grid's fairness is measured, not configured, with Q1-Q3 as the evidence, and saying where the answers would change. | Should | Planned |
+
+## Acceptance criteria
+
+K1 is done when every **Must** above is *Done*, and the README answers Q1-Q3 from recorded runs: for each question, the measured answer, the prediction it confirms or contradicts, the swept parameter's effect, and a check that each policy applied.
+
+## Environment
+
+Queue wait, fairness and utilisation here are *logical* measures: KWOK pods use no CPU, so these numbers depend on the policies and the trace, not on the host. Results from WSL2 are therefore valid for K1 core, labelled with their environment (NFR-10). What doesn't carry over: scheduler and controller latency at real scale, and the cost of preempting a real process (checkpoints, partial output). Control-plane throughput is host-dependent and belongs to K1a, which publishes from bare metal.
+
+## Depth projects (after the core)
+
+| Project | Scope |
+| --- | --- |
+| K1a Scheduling at scale | 100k short jobs: scheduler throughput, API server and etcd load, Job controller lag; one pod per task vs Indexed Jobs vs JobSet vs batching inside long-lived workers. Bare metal for published numbers. |
+| K1b Scheduler plugin (Go) | Score nodes by cached tick-data partitions, or bin-pack large jobs; measured on KWOK against the default scorer. |
+| K1c Data path | Tick data as Parquet in MinIO, a node-local cache, backtest throughput cold vs warm, interaction with K1b. |
+| K1d Elastic capacity | Cluster autoscaler with its KWOK provider; a preemptible tier with checkpoint and resume; wasted work measured. |
+
+Each gets its own decision questions here when it starts.
+
+## Out of scope
+
+- Real market data beyond the public ITCH sample, and any trading logic beyond a toy backtest.
+- MultiKueue and multi-cluster dispatch: that's K2.
+- Topology-aware scheduling: noted for K1a if node count makes it relevant.
