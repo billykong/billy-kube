@@ -1,0 +1,5 @@
+{
+  "about": "Cohort borrowing without reclaim: M1's queues as they are (manifests/cluster-queues.yaml).",
+  "patch": [],
+  "expect": {"borrowing": "some", "evictions": "none"}
+}

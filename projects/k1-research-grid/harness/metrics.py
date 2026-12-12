@@ -1,0 +1,164 @@
+"""Metrics for one run, from the job records made by observe.py (PRD K1-31).
+
+Input times are trace seconds; results are trace hours and CPU-hours. Every
+time-based metric covers the window [start, end): after the grid has warmed up
+and before submissions stop, so filling and draining the grid doesn't count.
+Queue waits cover jobs *submitted* in the window, however late they started.
+"""
+
+import math
+from collections import defaultdict
+
+from tracegen import CPU_PER_NODE
+
+
+def cpu(record):
+    return record["nodes"] * CPU_PER_NODE
+
+
+def percentile(values, p):
+    """Nearest rank: the smallest value with at least p% of values at or below it."""
+    ordered = sorted(values)
+    return ordered[max(1, math.ceil(len(ordered) * p / 100)) - 1]
+
+
+def spread(values):
+    if not values:
+        return {"n": 0}
+    return {"n": len(values), "p50": percentile(values, 50), "p99": percentile(values, 99), "max": max(values)}
+
+
+def wait_h(record):
+    """Queue wait: submission to the first time the job got its quota."""
+    return (record["intervals"][0][0] - record["submitted"]) / 3600
+
+
+def delay_h(record):
+    """Turnaround beyond the job's own run time: waiting, requeueing and redone work."""
+    return (record["intervals"][-1][1] - record["submitted"] - record["runtime_s"]) / 3600
+
+
+def finished(record):
+    return bool(record["intervals"]) and record["intervals"][-1][2] == "finished"
+
+
+def timeline(records, start, end):
+    """[(hours, {team: used CPU}, {team: demanded CPU})] for each stretch with no change.
+
+    Demand is the CPU of jobs submitted and not yet finished, running or not.
+    """
+    changes = defaultdict(list)
+    for r in records:
+        if r["submitted"] is None:
+            continue
+        changes[r["submitted"]].append((1, r["team"], cpu(r)))
+        for a, b, outcome in r["intervals"]:
+            changes[a].append((0, r["team"], cpu(r)))
+            if b is not None:
+                changes[b].append((0, r["team"], -cpu(r)))
+                if outcome == "finished":
+                    changes[b].append((1, r["team"], -cpu(r)))
+    used, demand = defaultdict(int), defaultdict(int)
+    stretches, at = [], start
+    for t in sorted(changes) + [end]:
+        t = min(t, end)
+        if t > at:
+            stretches.append(((t - at) / 3600, dict(used), dict(demand)))
+            at = t
+        for kind, team, delta in changes.get(t, []):
+            (used, demand)[kind][team] += delta
+    return stretches
+
+
+def utilisation(stretches, capacity):
+    """CPU-hours held by jobs / CPU-hours the grid had."""
+    hours = sum(h for h, _, _ in stretches)
+    return sum(h * sum(used.values()) for h, used, _ in stretches) / (capacity * hours)
+
+
+def share_of_entitlement(stretches, team, entitlement):
+    """CPU-hours a team held / CPU-hours it is entitled to. Above 1: it borrowed."""
+    hours = sum(h for h, _, _ in stretches)
+    return sum(h * used.get(team, 0) for h, used, _ in stretches) / (entitlement * hours)
+
+
+def entitlement_met(stretches, team, entitlement):
+    """Of the CPU a team wanted and was entitled to, the part it got (0 to 1).
+
+    A team that asks for little isn't treated unfairly by getting little, so
+    what it was owed at any moment is min(demand, entitlement). Borrowing at
+    one moment doesn't make up for being short at another. None: owed nothing.
+    """
+    owed = got = 0.0
+    for h, used, demand in stretches:
+        due = min(demand.get(team, 0), entitlement)
+        owed += h * due
+        got += h * min(used.get(team, 0), due)
+    return got / owed if owed else None
+
+
+def jain(values):
+    """Jain's index: 1 when all values are equal, 1/n when one has everything."""
+    squares = sum(v * v for v in values)
+    return sum(values) ** 2 / (len(values) * squares) if squares else 1.0
+
+
+def jain_by_window(records, start, end, entitlements, window_h):
+    """Jain's index over teams' entitlement_met, for each window of the run."""
+    out, step = [], window_h * 3600
+    a = start
+    while a + step <= end:
+        stretches = timeline(records, a, a + step)
+        met = [entitlement_met(stretches, t, e) for t, e in entitlements.items()]
+        met = [m for m in met if m is not None]
+        if len(met) > 1:
+            out.append(jain(met))
+        a += step
+    return out
+
+
+def thrown_away_cpu_h(records, start, end):
+    """CPU-hours run by attempts that were evicted: no checkpoints, so all redone."""
+    total = 0.0
+    for r in records:
+        for a, b, outcome in r["intervals"]:
+            if outcome == "evicted":
+                total += max(0, min(b, end) - max(a, start)) / 3600 * cpu(r)
+    return total
+
+
+def reserved_idle_cpu_h(records, start, end, tier, reserved_cpu):
+    """CPU-hours of a slice reserved for `tier` that the tier left unused."""
+    stretches = timeline([r for r in records if r["tier"] == tier], start, end)
+    return sum(h * max(0, reserved_cpu - sum(used.values())) for h, used, _ in stretches)
+
+
+def summarise(records, params, window_h=1.0, reserved=None):
+    """All metrics for a run, as (metric name, {key: value}) pairs."""
+    start, end = params["warmup_hours"] * 3600, params["hours"] * 3600
+    entitlements = params["entitlement_cpu"]
+    stretches = timeline(records, start, end)
+    counted = [r for r in records if start <= r["submitted"] < end]
+    out = []
+    for team in entitlements:
+        for tier in sorted({r["tier"] for r in counted if r["team"] == team}):
+            group = [r for r in counted if r["team"] == team and r["tier"] == tier]
+            for name, value in (("queue_wait_h", wait_h), ("delay_h", delay_h)):
+                out.append((name, dict(team=team, tier=tier, **spread([value(r) for r in group]))))
+    for team, entitlement in entitlements.items():
+        out.append(("share", {
+            "team": team,
+            "of_entitlement": share_of_entitlement(stretches, team, entitlement),
+            "entitlement_met": entitlement_met(stretches, team, entitlement),
+        }))
+    windows = jain_by_window(records, start, end, entitlements, window_h)
+    out.append(("grid", {
+        "utilisation": utilisation(stretches, sum(entitlements.values())),
+        "jain_window_h": window_h,
+        "jain_p50": percentile(windows, 50) if windows else None,
+        "jain_min": min(windows) if windows else None,
+        "thrown_away_cpu_h": thrown_away_cpu_h(records, start, end),
+        "reserved_idle_cpu_h": reserved_idle_cpu_h(records, start, end, **reserved) if reserved else 0.0,
+        "jobs_completed": sum(1 for r in records if finished(r) and start <= r["intervals"][-1][1] < end),
+    }))
+    return out

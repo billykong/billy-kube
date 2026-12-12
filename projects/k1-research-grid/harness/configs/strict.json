@@ -1,0 +1,8 @@
+{
+  "about": "Strict per-team quotas: M1's queues with borrowing turned off on the simulated CPU nodes.",
+  "patch": [
+    {"op": "replace", "path": "/spec/resourceGroups/0/flavors/0/resources/0/borrowingLimit", "value": "0"},
+    {"op": "replace", "path": "/spec/resourceGroups/0/flavors/0/resources/1/borrowingLimit", "value": "0"}
+  ],
+  "expect": {"borrowing": "none", "evictions": "none", "quota_binds": true}
+}

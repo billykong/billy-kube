@@ -1,0 +1,27 @@
+{
+  "name": "q1",
+  "about": "Q1, lend idle quota? Equities asks for more than its quota all day (the borrower). Futures and options are quiet on average but submit in bursts (the lenders).",
+  "hours": 8,
+  "warmup_hours": 1,
+  "time_scale": 60,
+  "entitlement_cpu": {"equities": 2400, "futures": 2000, "options": 2000},
+  "streams": [
+    {
+      "name": "equities-research", "team": "equities", "tier": "research", "load": 1.2,
+      "nodes": [[1, 4], [2, 3], [4, 3], [8, 2], [16, 1]],
+      "runtime_minutes": {"median": 60, "sigma": 0.7, "min": 5, "max": 240}
+    },
+    {
+      "name": "futures-research", "team": "futures", "tier": "research", "load": 0.5,
+      "burst": {"on_hours": 1, "off_hours": 1},
+      "nodes": [[1, 4], [2, 3], [4, 3], [8, 2], [16, 1]],
+      "runtime_minutes": {"median": 30, "sigma": 0.7, "min": 5, "max": 120}
+    },
+    {
+      "name": "options-research", "team": "options", "tier": "research", "load": 0.5,
+      "burst": {"on_hours": 1, "off_hours": 1},
+      "nodes": [[1, 4], [2, 3], [4, 3], [8, 2], [16, 1]],
+      "runtime_minutes": {"median": 30, "sigma": 0.7, "min": 5, "max": 120}
+    }
+  ]
+}
