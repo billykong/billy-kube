@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 KV = re.compile(r'(\w+)=("[^"]*"|\S*)')
-LABELS = ("name", "team", "tier", "jain_window_h", "n")
+LABELS = ("name", "team", "tier", "jain_window_h")
 
 
 def parse(text, name):

@@ -24,7 +24,8 @@ GO_MODULES := $(patsubst %/go.mod,%,$(shell find projects -name go.mod))
 .PHONY: cluster-up cluster-down cluster-up-tuned hugepages-on hugepages-off \
 	bench-image bench-load bench-baseline bench-tuned check-latency-node \
 	summarise lint test host-status host-tuning-runtime host-revert-runtime \
-	host-tuning-boot host-revert-boot k1-up k1-nodes k1-verify k1-down
+	host-tuning-boot host-revert-boot k1-up k1-nodes k1-verify k1-down \
+	k1-run k1-compare
 
 cluster-up:
 	kind create cluster --name $(CLUSTER) --config $(KIND_CONFIG)
@@ -87,6 +88,18 @@ k1-nodes:
 k1-verify:
 	$(K1)/scripts/verify.sh
 
+# Replays a trace under each configuration and seed; saves to results/m2/.
+# About 10 minutes per run with the q1 trace.
+K1_TRACE ?= q1
+K1_CONFIGS ?= strict,borrow
+K1_SEEDS ?= 1,2,3
+k1-run:
+	$(K1)/harness/run.sh --trace $(abspath $(K1)/harness/traces/$(K1_TRACE).json) --configs $(K1_CONFIGS) --seeds $(K1_SEEDS)
+
+# Median (min to max) per configuration, and per-seed differences from the first.
+k1-compare:
+	python3 $(K1)/harness/compare.py --configs $(K1_CONFIGS) $(K1)/results/m2
+
 k1-down:
 	kind delete cluster --name $(K1_CLUSTER)
 
@@ -100,9 +113,10 @@ lint:
 	@unformatted=$$(gofmt -l $(GO_MODULES)); \
 	  if [ -n "$$unformatted" ]; then echo "gofmt needed: $$unformatted"; exit 1; fi
 	for m in $(GO_MODULES); do (cd $$m && go vet ./...) || exit 1; done
-	python3 -m py_compile scripts/*.py
+	python3 -m py_compile scripts/*.py $(K1)/harness/*.py
 
 test:
 	for m in $(GO_MODULES); do (cd $$m && go test ./...) || exit 1; done
 	for t in $(SH_TESTS); do $$t || exit 1; done
 	cd scripts && python3 summarise_test.py
+	cd $(K1)/harness && python3 harness_test.py
