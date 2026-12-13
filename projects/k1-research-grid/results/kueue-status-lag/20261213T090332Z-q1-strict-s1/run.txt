@@ -1,0 +1,22 @@
+env date_utc=2026-12-13T09:03:34Z variant=k1-q1-strict git_commit=f92cdd3 git_dirty=0 host=LAPTOP-6L0CUJUJ env_type=wsl2 kernel=5.15.167.4-microsoft-standard-WSL2 node_kernel=5.15.167.4-microsoft-standard-WSL2 cpu_model="AMD Ryzen 5 5600H with Radeon Graphics" cpus=8 smt=1 governor=unknown turbo=unknown host_hugepages_2m=0 kind=v0.33.0 context=kind-billy-kube-grid k8s=v1.37.0 cni=kindnet unknown
+run config=strict trace=q1 seed=1 digest=6a8882ab60a2 jobs=383 time_scale=60 load_equities=1.2310 load_futures=0.3812 load_options=0.7606
+check name=observation-complete result=pass
+check name=all-jobs-finished result=pass finished=383/383
+check name=submitted-on-time result=pass max_lag_s=2.0 limit=2
+check name=grid-keeps-up result=pass overhead_p50_s=1.0 overhead_p99_s=2.0 limit=4
+check name=within-capacity result=pass peak_cpu=5984 capacity=6400
+check name=policy-unchanged-during-run result=pass
+check name=policy-borrowing result=pass expect=none peak_over_quota_cpu=0 kueue_reported_cpu=0
+check name=policy-evictions result=pass expect=none evictions=0
+check name=policy-quota-binds result=pass hours_blocked_with_room=8.23
+metric name=queue_wait_h team=equities tier=research n=135 p50=0.0667 p99=3.8667 max=4.4167
+metric name=delay_h team=equities tier=research n=135 p50=0.0833 p99=3.8833 max=4.4333
+metric name=queue_wait_h team=futures tier=research n=54 p50=0.0000 p99=0.2667 max=0.2667
+metric name=delay_h team=futures tier=research n=54 p50=0.0167 p99=0.2833 max=0.2833
+metric name=queue_wait_h team=options tier=research n=143 p50=0.0000 p99=0.6500 max=0.8333
+metric name=delay_h team=options tier=research n=143 p50=0.0167 p99=0.6667 max=0.8500
+metric name=share team=equities of_entitlement=0.9301 entitlement_met=0.9761
+metric name=share team=futures of_entitlement=0.3096 entitlement_met=0.9847
+metric name=share team=options of_entitlement=0.8195 entitlement_met=0.9529
+metric name=grid utilisation=0.7016 jain_window_h=1.0000 jain_p50=0.9995 jain_min=0.9985 thrown_away_cpu_h=0.0000 reserved_idle_cpu_h=0.0000 jobs_completed=314
+summary result=pass

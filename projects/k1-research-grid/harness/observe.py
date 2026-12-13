@@ -69,6 +69,34 @@ def releases(versions):
     return out
 
 
+def held_pods(workload):
+    """How many pods' quota a Workload version holds, as Kueue counts it:
+    reserved and not finished, less the pods that have already completed."""
+    c = conditions(workload)
+    if c.get("QuotaReserved", {}).get("status") != "True" or c.get("Finished", {}).get("status") == "True":
+        return 0
+    return workload["pods"] - sum(p["count"] for p in workload["status"].get("reclaimablePods") or [])
+
+
+def usage_timeline(arrivals, cpu_per_pod):
+    """{team: [(time, CPU held)]}, a step for each change, in arrival order.
+
+    arrivals: Workload versions in the order the watch delivered them, each
+    with "at" (arrival time), "uid", "team" and "pods". The watch delivers
+    them in the order the API server stored them, so unlike the API's
+    whole-second timestamps this can order changes within a second.
+    """
+    held, used, out = {}, {}, {}
+    for v in arrivals:
+        cpu = held_pods(v) * cpu_per_pod
+        change = cpu - held.get(v["uid"], 0)
+        if change:
+            held[v["uid"]] = cpu
+            used[v["team"]] = used.get(v["team"], 0) + change
+            out.setdefault(v["team"], []).append((v["at"], used[v["team"]]))
+    return out
+
+
 def job_records(trace_jobs, created, history, t0, scale):
     """One record per trace job, with times in trace seconds from the run's start.
 

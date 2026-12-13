@@ -1,0 +1,22 @@
+env date_utc=2026-12-13T09:28:16Z variant=k1-q1-borrow git_commit=7ccf08a git_dirty=0 host=LAPTOP-6L0CUJUJ env_type=wsl2 kernel=5.15.167.4-microsoft-standard-WSL2 node_kernel=5.15.167.4-microsoft-standard-WSL2 cpu_model="AMD Ryzen 5 5600H with Radeon Graphics" cpus=8 smt=1 governor=unknown turbo=unknown host_hugepages_2m=0 kind=v0.33.0 context=kind-billy-kube-grid k8s=v1.37.0 cni=kindnet unknown
+run config=borrow trace=q1 seed=2 digest=4865b98fa523 jobs=299 time_scale=60 load_equities=1.2621 load_futures=0.2367 load_options=0.6463
+check name=observation-complete result=pass
+check name=all-jobs-finished result=pass finished=299/299
+check name=submitted-on-time result=pass max_lag_s=0.0 limit=2
+check name=clock-steady result=pass steps=21 largest_s=0.77 limit=1.0
+check name=grid-keeps-up result=pass overhead_p50_s=1.0 overhead_p99_s=2.0 limit=4
+check name=within-capacity result=pass peak_cpu=6400 capacity=6400
+check name=policy-unchanged-during-run result=pass
+check name=policy-borrowing result=pass expect=some peak_over_quota_cpu=1440 kueue_reported_cpu=1408 kueue_figure_off_by_s=0.04 limit=2.0 team=options at_s=231.0 cpu=3104
+check name=policy-evictions result=pass expect=none evictions=0
+metric name=queue_wait_h team=equities tier=research n=122 p50=0.0000 p99=0.3167 max=0.4000
+metric name=delay_h team=equities tier=research n=122 p50=0.0167 p99=0.3333 max=0.4167
+metric name=queue_wait_h team=futures tier=research n=41 p50=0.0000 p99=0.0167 max=0.0167
+metric name=delay_h team=futures tier=research n=41 p50=0.0167 p99=0.0333 max=0.0333
+metric name=queue_wait_h team=options tier=research n=92 p50=0.0000 p99=0.4167 max=0.4167
+metric name=delay_h team=options tier=research n=92 p50=0.0167 p99=0.4333 max=0.4333
+metric name=share team=equities of_entitlement=1.2083 entitlement_met=1.0000
+metric name=share team=futures of_entitlement=0.2045 entitlement_met=0.9970
+metric name=share team=options of_entitlement=0.6464 entitlement_met=0.9999
+metric name=grid utilisation=0.7190 jain_window_h=1.0000 jain_p50=1.0000 jain_min=1.0000 thrown_away_cpu_h=0.0000 reserved_idle_cpu_h=0.0000 jobs_completed=247
+summary result=pass
