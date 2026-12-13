@@ -61,6 +61,27 @@ borrowed() { # borrowed <cq> <flavor> <resource>
   kubectl get clusterqueue "$1" -o \
     "jsonpath={.status.flavorsReservation[?(@.name==\"$2\")].resources[?(@.name==\"$3\")].borrowed}"
 }
+# wait_borrowed <cq> <flavor> <resource> <value>: print what the ClusterQueue
+# reports as borrowed once it reaches <value>, or after 15 s. Kueue updates
+# that status a little after it admits a Workload, so read it at once and it
+# can still show the figure from before.
+wait_borrowed() {
+  local b
+  for _ in $(seq 15); do
+    b=$(borrowed "$1" "$2" "$3")
+    [ "$b" = "$4" ] && break
+    sleep 1
+  done
+  echo "$b"
+}
+# denied <command...>: pass if the API server refuses the request, naming the
+# queue policy. A policy bound with validationActions Warn names it too, in a
+# warning, but lets the request through: that must fail.
+denied() {
+  local msg
+  if msg=$("$@" 2>&1); then echo fail; return; fi
+  [[ $msg == *grid-queue-required* ]] && echo pass || echo fail
+}
 
 run() {
   "$REPO_DIR/scripts/env-record.sh" k1-m1-verify
@@ -92,10 +113,8 @@ run() {
 
   # K1-06: nothing bypasses the queues; cluster-admin credentials, server-side dry run.
   local msg
-  msg=$(kubectl -n equities create job no-queue --image=sim --dry-run=server -- true 2>&1)
-  check policy-rejects-unqueued-job "$([[ $msg == *grid-queue-required* ]] && echo pass || echo fail)"
-  msg=$(kubectl -n equities run bare-pod --image=sim --dry-run=server 2>&1)
-  check policy-rejects-bare-pod "$([[ $msg == *grid-queue-required* ]] && echo pass || echo fail)"
+  check policy-rejects-unqueued-job "$(denied kubectl -n equities create job no-queue --image=sim --dry-run=server -- true)"
+  check policy-rejects-bare-pod "$(denied kubectl -n equities run bare-pod --image=sim --dry-run=server)"
   msg=$(kubectl -n default create job outside-grid --image=sim --dry-run=server -- true 2>&1)
   check policy-ignores-other-namespaces "$([[ $msg == *created* ]] && echo pass || echo fail)"
 
@@ -121,7 +140,7 @@ run() {
   sim_job borrow equities 100 32 300s
   if wait_admitted equities borrow; then r=pass; else r=fail; fi
   local b
-  b=$(borrowed equities sim-cpu cpu)
+  b=$(wait_borrowed equities sim-cpu cpu 800)
   check borrow-idle-quota "$([ "$r" = pass ] && [ "$b" = 800 ] && echo pass || echo fail)" "requested_cpu=3200 nominal=2400 borrowed=${b:-none}"
   # ... the cohort still has room for futures within its own quota ...
   sim_job lend futures 60 32 300s
