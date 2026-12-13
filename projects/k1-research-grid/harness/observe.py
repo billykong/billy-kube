@@ -69,6 +69,20 @@ def releases(versions):
     return out
 
 
+def eviction_reasons(versions):
+    """Why the job was evicted, once per eviction: the reason on Kueue's
+    Preempted condition (e.g. InCohortReclamation), or else on Evicted."""
+    out, seen = [], set()
+    for workload in versions:
+        c = conditions(workload)
+        evicted = c.get("Evicted")
+        if evicted and evicted["status"] == "True" and evicted["lastTransitionTime"] not in seen:
+            seen.add(evicted["lastTransitionTime"])
+            preempted = c.get("Preempted")
+            out.append(preempted["reason"] if preempted and preempted["status"] == "True" else evicted["reason"])
+    return out
+
+
 def held_pods(workload):
     """How many pods' quota a Workload version holds, as Kueue counts it:
     reserved and not finished, less the pods that have already completed."""
@@ -113,5 +127,6 @@ def job_records(trace_jobs, created, history, t0, scale):
             submitted=trace_time(epoch(timestamp)) if timestamp else None,
             intervals=[[trace_time(a), trace_time(b), outcome] for a, b, outcome in run_intervals(history.get(uid, []))],
             released=[[trace_time(t), pods] for t, pods in releases(history.get(uid, []))],
+            evicted_by=eviction_reasons(history.get(uid, [])),
         ))
     return records

@@ -9,6 +9,8 @@ configuration file says what to expect (see configs/*.json):
               must match the Workloads, give or take MAX_STATUS_LAG_S, or
               the records are missing something (or Kueue is).
   evictions   "some" or "none".
+  eviction_reason  if set, every eviction must have this reason (for
+              example InCohortReclamation: a lender taking back its quota).
   quota_binds true: a job waited while the rest of the grid had room for it.
               Without this, a strict-quota run where nobody hit a quota would
               pass while testing nothing.
@@ -140,8 +142,10 @@ def check_run(records, params, expect, observed, spec_unchanged, observed_fully)
     out.append(borrowing_check(records, params, expect, observed))
 
     evictions = sum(1 for r in records for i in r["intervals"] if i[2] == "evicted")
-    out.append(("policy-evictions", (evictions > 0) == (expect["evictions"] == "some"),
-                "expect=%s evictions=%d" % (expect["evictions"], evictions)))
+    reasons = sorted({why for r in records for why in r.get("evicted_by", [])})
+    right_reason = "eviction_reason" not in expect or reasons in ([], [expect["eviction_reason"]])
+    out.append(("policy-evictions", (evictions > 0) == (expect["evictions"] == "some") and right_reason,
+                "expect=%s evictions=%d reasons=%s" % (expect["evictions"], evictions, ",".join(reasons) or "none")))
     if expect.get("quota_binds"):
         out.append(("policy-quota-binds", peak["blocked_h"] > 0, "hours_blocked_with_room=%.2f" % peak["blocked_h"]))
     return out
