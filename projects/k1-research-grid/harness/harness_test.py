@@ -236,6 +236,16 @@ class CheckTest(unittest.TestCase):
         self.assertIn("policy-borrowing", self.failed(self.borrow_run, self.STRICT, borrowed=0))
         self.assertIn("policy-borrowing", self.failed(self.strict_run, self.STRICT, borrowed=160))
 
+    def test_the_sources_must_agree_team_by_team(self):
+        # Seed 2's first borrowing run: the records saw 32 CPU more than Kueue.
+        # The old check passed it because both figures were above zero.
+        self.assertEqual(self.failed(self.borrow_run, self.BORROW, borrowed=128), ["policy-borrowing"])
+        self.assertEqual(self.failed(self.borrow_run, self.BORROW, borrowed=192), ["policy-borrowing"])
+        # Same peak, wrong team: b reports borrowing that the records give to a.
+        result = checks.check_run(self.borrow_run, self.PARAMS, self.BORROW, {"a": 0, "b": 160}, True, True)
+        self.assertEqual([(n, d) for n, ok, d in result if not ok],
+                         [("policy-borrowing", "expect=some peak_over_quota_cpu=160 kueue_reported_cpu=160 a=160/0 b=0/160")])
+
     def test_strict_run_where_no_quota_was_reached_fails(self):
         self.assertEqual(self.failed(self.strict_run[:1], self.STRICT), ["policy-quota-binds"])
 

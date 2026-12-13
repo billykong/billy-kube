@@ -5,6 +5,9 @@ kept up), and the policy the run is named after showed up in what happened. A
 configuration file says what to expect (see configs/*.json):
 
   borrowing   "some": a team held more than its quota; "none": no team did.
+              Either way, each team's peak must be the same in the records
+              and in Kueue's own ClusterQueue status, or the records are
+              missing something (or Kueue is).
   evictions   "some" or "none".
   quota_binds true: a job waited while the rest of the grid had room for it.
               Without this, a strict-quota run where nobody hit a quota would
@@ -56,7 +59,8 @@ def check_run(records, params, expect, reported_borrowed, spec_unchanged, observ
     """[(check name, passed, detail)] for one run.
 
     reported_borrowed: {team: peak CPU that Kueue's own ClusterQueue status
-    called borrowed}, a second source for what the records say.
+    called borrowed}, a second source for what the records say. Teams whose
+    two figures differ are named in the detail as team=records/kueue.
     """
     scale, entitlements = params["time_scale"], params["entitlement_cpu"]
     out = [("observation-complete", observed_fully, "")]
@@ -77,12 +81,13 @@ def check_run(records, params, expect, reported_borrowed, spec_unchanged, observ
     out.append(("within-capacity", peak["grid"] <= capacity, "peak_cpu=%d capacity=%d" % (peak["grid"], capacity)))
     out.append(("policy-unchanged-during-run", spec_unchanged, ""))
 
-    seen, reported = max(peak["over_quota"].values()), max(reported_borrowed.values(), default=0)
-    detail = "expect=%s peak_over_quota_cpu=%d kueue_reported_cpu=%d" % (expect["borrowing"], seen, reported)
-    if expect["borrowing"] == "some":
-        out.append(("policy-borrowing", seen > 0 and reported > 0, detail))
-    else:
-        out.append(("policy-borrowing", seen <= 0 and reported == 0, detail))
+    seen = max(peak["over_quota"].values())
+    differ = sorted(t for t in entitlements if peak["over_quota"][t] != reported_borrowed.get(t, 0))
+    detail = "expect=%s peak_over_quota_cpu=%d kueue_reported_cpu=%d" % (
+        expect["borrowing"], seen, max(reported_borrowed.values(), default=0))
+    detail += "".join(" %s=%d/%d" % (t, peak["over_quota"][t], reported_borrowed.get(t, 0)) for t in differ)
+    borrowed = seen > 0 if expect["borrowing"] == "some" else seen <= 0
+    out.append(("policy-borrowing", borrowed and not differ, detail))
 
     evictions = sum(1 for r in records for i in r["intervals"] if i[2] == "evicted")
     out.append(("policy-evictions", (evictions > 0) == (expect["evictions"] == "some"),

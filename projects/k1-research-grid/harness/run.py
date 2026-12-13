@@ -88,19 +88,20 @@ class Api:
             conn.close()
 
 
-class WorkloadWatch(threading.Thread):
-    """Keeps every version of every Workload, in order, by Job UID."""
+class Watch(threading.Thread):
+    """Calls see(object) for every version of every object of one kind, in
+    order: first those that exist, then each change, until stop()."""
 
-    def __init__(self, api):
+    def __init__(self, api, path):
         super().__init__(daemon=True)
-        listed = api.call("GET", KUEUE + "/workloads")
-        if listed["items"]:
-            raise RuntimeError("%d Workloads exist before the run" % len(listed["items"]))
+        listed = api.call("GET", path)
+        for item in listed["items"]:
+            self.see(item)
         self.conn, self.response = api.open(
-            "GET", "%s/workloads?watch=1&timeoutSeconds=14400&resourceVersion=%s" % (KUEUE, listed["metadata"]["resourceVersion"]),
+            "GET", "%s?watch=1&timeoutSeconds=14400&resourceVersion=%s" % (path, listed["metadata"]["resourceVersion"]),
             timeout=14400)
         self.socket = self.conn.sock
-        self.history, self.finished, self.stopping, self.complete = {}, set(), False, True
+        self.stopping, self.complete = False, True
         self.start()
 
     def run(self):
@@ -109,47 +110,61 @@ class WorkloadWatch(threading.Thread):
                 event = json.loads(line)
                 if event["type"] == "ERROR":
                     break
-                workload = event["object"]
-                uid = workload["metadata"].get("labels", {}).get("kueue.x-k8s.io/job-uid")
-                # Only what observe.py reads; the rest is bulk.
-                version = {
-                    "metadata": {"managedFields": [{"manager": m["manager"], "time": m["time"]}
-                                                   for m in workload["metadata"].get("managedFields", [])
-                                                   if m["manager"] == observe.RECLAIM_MANAGER]},
-                    "status": {k: workload.get("status", {}).get(k) or [] for k in ("conditions", "reclaimablePods")},
-                }
-                self.history.setdefault(uid, []).append(version)
-                if observe.conditions(version).get("Finished", {}).get("status") == "True":
-                    self.finished.add(uid)
+                self.see(event["object"])
         except (OSError, ValueError, AttributeError):
             pass  # closed, by stop() or by the server
         if not self.stopping:
             self.complete = False
-            log("the Workload watch ended early; this run will fail its checks")
+            log("a watch ended early; this run will fail its checks")
 
     def stop(self):
         self.stopping = True
         self.socket.shutdown(socket.SHUT_RDWR)  # wakes the blocked read
 
 
-class BorrowedPoll(threading.Thread):
-    """Peak CPU that each ClusterQueue's own status reports as borrowed."""
+class WorkloadWatch(Watch):
+    """Keeps every version of every Workload, in order, by Job UID."""
+
+    def __init__(self, api):
+        self.history, self.finished = {}, set()
+        super().__init__(api, KUEUE + "/workloads")
+        if self.history:
+            self.stop()
+            raise RuntimeError("%d Workloads exist before the run" % len(self.history))
+
+    def see(self, workload):
+        uid = workload["metadata"].get("labels", {}).get("kueue.x-k8s.io/job-uid")
+        # Only what observe.py reads; the rest is bulk.
+        version = {
+            "metadata": {"managedFields": [{"manager": m["manager"], "time": m["time"]}
+                                           for m in workload["metadata"].get("managedFields", [])
+                                           if m["manager"] == observe.RECLAIM_MANAGER]},
+            "status": {k: workload.get("status", {}).get(k) or [] for k in ("conditions", "reclaimablePods")},
+        }
+        self.history.setdefault(uid, []).append(version)
+        if observe.conditions(version).get("Finished", {}).get("status") == "True":
+            self.finished.add(uid)
+
+
+class BorrowedWatch(Watch):
+    """Peak CPU that each team's ClusterQueue status reports as borrowed.
+
+    A watch, not a poll: Kueue may hold a peak for less than a second, and a
+    poll that misses it would look like a disagreement with the records.
+    """
 
     def __init__(self, api, teams):
-        super().__init__(daemon=True)
-        self.api, self.peak, self.done = api, dict.fromkeys(teams, 0), threading.Event()
-        self.complete = False
-        self.start()
+        self.peak = dict.fromkeys(teams, 0)
+        super().__init__(api, KUEUE + "/clusterqueues")
 
-    def run(self):
-        while not self.done.wait(2):
-            for cq in self.api.call("GET", KUEUE + "/clusterqueues")["items"]:
-                for flavor in cq.get("status", {}).get("flavorsReservation", []):
-                    for res in flavor["resources"]:
-                        if res["name"] == "cpu" and cq["metadata"]["name"] in self.peak:
-                            name = cq["metadata"]["name"]
-                            self.peak[name] = max(self.peak[name], observe.cpus(res.get("borrowed", "0")))
-        self.complete = True
+    def see(self, cq):
+        name = cq["metadata"]["name"]
+        if name not in self.peak:
+            return
+        for flavor in cq.get("status", {}).get("flavorsReservation", []):
+            for res in flavor["resources"]:
+                if res["name"] == "cpu":
+                    self.peak[name] = max(self.peak[name], observe.cpus(res.get("borrowed", "0")))
 
 
 def queue_specs(api):
@@ -206,7 +221,7 @@ def job_manifest(job, scale):
 def replay(api, jobs, params):
     """Submit the jobs on schedule, wait for them, return what was observed."""
     teams, scale = params["entitlement_cpu"], params["time_scale"]
-    watch, poll = WorkloadWatch(api), BorrowedPoll(api, teams)
+    watch, borrowed = WorkloadWatch(api), BorrowedWatch(api, teams)
     created, errors = {}, []
 
     def submit(job):
@@ -229,10 +244,10 @@ def replay(api, jobs, params):
     while len(watch.finished) < len(created) and watch.is_alive() and time.time() < deadline:
         time.sleep(1)
     time.sleep(3)  # the last status updates
-    watch.stop()
-    poll.done.set()
-    poll.join(30)
-    return observe.job_records(jobs, created, watch.history, t0, scale), poll.peak, watch.complete and poll.complete
+    for w in (watch, borrowed):
+        w.stop()
+        w.join(30)
+    return observe.job_records(jobs, created, watch.history, t0, scale), borrowed.peak, watch.complete and borrowed.complete
 
 
 def kv_line(record, values):
