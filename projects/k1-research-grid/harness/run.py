@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Runs a trace on the K1 grid under one or more queue configurations.
+
+For each seed, each configuration replays the same trace, one after another.
+Each run gets a directory in results/m2/ holding:
+  run.txt      environment, checks, metrics and the result, as key=value lines
+  trace.jsonl  the parameters, seed and jobs that were submitted
+  jobs.jsonl   what happened to each job; the metrics can be recomputed from it
+A run whose checks fail is kept, marked fail, and left out by compare.py.
+
+Deletes all Jobs in the team namespaces. Use harness/run.sh, which points
+kubectl at the grid cluster and nothing else.
+
+Usage: run.py [--trace traces/q1.json] [--configs strict,borrow] [--seeds 1,2,3]
+       run.py --recompute <run dir>     (prints metrics from saved jobs.jsonl)
+"""
+
+import argparse
+import http.client
+import json
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+
+import checks
+import metrics
+import observe
+import tracegen
+
+HERE = Path(__file__).resolve().parent
+K1_DIR = HERE.parent
+REPO = K1_DIR.parent.parent
+KUEUE = "/apis/kueue.x-k8s.io/v1beta2"
+JOB_LABEL = "billy-kube/trace-job"
+
+
+def log(message):
+    print(datetime.now(timezone.utc).strftime("%H:%M:%S"), message, file=sys.stderr, flush=True)
+
+
+def kubectl(*args, **kw):
+    return subprocess.run(["kubectl", *args], check=True, capture_output=True, text=True, **kw).stdout
+
+
+class Api:
+    """Kubernetes API through `kubectl proxy` on a private unix socket.
+
+    One process per request would cost more CPU than the grid being measured.
+    """
+
+    def __init__(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = self.dir.name + "/api.sock"
+        self.proxy = subprocess.Popen(["kubectl", "proxy", "--unix-socket", self.path], stdout=subprocess.DEVNULL)
+        for _ in range(50):
+            if Path(self.path).exists():
+                return
+            time.sleep(0.1)
+        raise RuntimeError("kubectl proxy did not start")
+
+    def close(self):
+        self.proxy.terminate()
+        self.proxy.wait()
+        self.dir.cleanup()
+
+    def open(self, method, path, body=None, timeout=60):
+        conn = http.client.HTTPConnection("localhost", timeout=timeout)
+        conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.sock.settimeout(timeout)
+        conn.sock.connect(self.path)
+        conn.request(method, path, body and json.dumps(body), {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        if response.status >= 300:
+            raise RuntimeError("%s %s: %d %s" % (method, path, response.status, response.read(500)))
+        return conn, response
+
+    def call(self, method, path, body=None):
+        conn, response = self.open(method, path, body)
+        try:
+            return json.load(response)
+        finally:
+            conn.close()
+
+
+class WorkloadWatch(threading.Thread):
+    """Keeps every version of every Workload, in order, by Job UID."""
+
+    def __init__(self, api):
+        super().__init__(daemon=True)
+        listed = api.call("GET", KUEUE + "/workloads")
+        if listed["items"]:
+            raise RuntimeError("%d Workloads exist before the run" % len(listed["items"]))
+        self.conn, self.response = api.open(
+            "GET", "%s/workloads?watch=1&timeoutSeconds=14400&resourceVersion=%s" % (KUEUE, listed["metadata"]["resourceVersion"]),
+            timeout=14400)
+        self.socket = self.conn.sock
+        self.history, self.finished, self.stopping, self.complete = {}, set(), False, True
+        self.start()
+
+    def run(self):
+        try:
+            for line in self.response:
+                event = json.loads(line)
+                if event["type"] == "ERROR":
+                    break
+                workload = event["object"]
+                uid = workload["metadata"].get("labels", {}).get("kueue.x-k8s.io/job-uid")
+                # Only what observe.py reads; the rest is bulk.
+                version = {
+                    "metadata": {"managedFields": [{"manager": m["manager"], "time": m["time"]}
+                                                   for m in workload["metadata"].get("managedFields", [])
+                                                   if m["manager"] == observe.RECLAIM_MANAGER]},
+                    "status": {k: workload.get("status", {}).get(k) or [] for k in ("conditions", "reclaimablePods")},
+                }
+                self.history.setdefault(uid, []).append(version)
+                if observe.conditions(version).get("Finished", {}).get("status") == "True":
+                    self.finished.add(uid)
+        except (OSError, ValueError, AttributeError):
+            pass  # closed, by stop() or by the server
+        if not self.stopping:
+            self.complete = False
+            log("the Workload watch ended early; this run will fail its checks")
+
+    def stop(self):
+        self.stopping = True
+        self.socket.shutdown(socket.SHUT_RDWR)  # wakes the blocked read
+
+
+class BorrowedPoll(threading.Thread):
+    """Peak CPU that each ClusterQueue's own status reports as borrowed."""
+
+    def __init__(self, api, teams):
+        super().__init__(daemon=True)
+        self.api, self.peak, self.done = api, dict.fromkeys(teams, 0), threading.Event()
+        self.complete = False
+        self.start()
+
+    def run(self):
+        while not self.done.wait(2):
+            for cq in self.api.call("GET", KUEUE + "/clusterqueues")["items"]:
+                for flavor in cq.get("status", {}).get("flavorsReservation", []):
+                    for res in flavor["resources"]:
+                        if res["name"] == "cpu" and cq["metadata"]["name"] in self.peak:
+                            name = cq["metadata"]["name"]
+                            self.peak[name] = max(self.peak[name], observe.cpus(res.get("borrowed", "0")))
+        self.complete = True
+
+
+def queue_specs(api):
+    return {cq["metadata"]["name"]: cq["spec"] for cq in api.call("GET", KUEUE + "/clusterqueues")["items"]}
+
+
+def configure(api, config, entitlements):
+    """Reset the queues to M1's, apply the configuration's patch, return the specs."""
+    kubectl("apply", "--server-side", "--force-conflicts", "-f", str(K1_DIR / "manifests/cluster-queues.yaml"))
+    for team in entitlements:
+        if config["patch"]:
+            kubectl("patch", "clusterqueue", team, "--type=json", "-p", json.dumps(config["patch"]))
+    specs = queue_specs(api)
+    for team, cpu in entitlements.items():
+        flavor = specs[team]["resourceGroups"][0]["flavors"][0]
+        nominal = next(observe.cpus(r["nominalQuota"]) for r in flavor["resources"] if r["name"] == "cpu")
+        if flavor["name"] != "sim-cpu" or nominal != cpu:
+            raise RuntimeError("%s: the trace assumes %d CPU, the cluster's quota is %s" % (team, cpu, nominal))
+    return specs
+
+
+def clean(teams):
+    for team in teams:
+        kubectl("-n", team, "delete", "jobs", "--all", "--wait=true")
+    for _ in range(90):
+        if not any(kubectl("-n", t, "get", "pods,workloads", "-o", "name").strip() for t in teams):
+            return
+        time.sleep(1)
+    raise RuntimeError("old pods or Workloads are still there")
+
+
+def job_manifest(job, scale):
+    cpu = tracegen.CPU_PER_NODE
+    return {
+        "apiVersion": "batch/v1", "kind": "Job",
+        "metadata": {"name": job["id"], "namespace": job["team"], "labels": {
+            "kueue.x-k8s.io/queue-name": job["team"], JOB_LABEL: job["id"], "billy-kube/tier": job["tier"]}},
+        "spec": {
+            "parallelism": job["nodes"], "completions": job["nodes"],
+            "template": {
+                "metadata": {"annotations": {"pod-complete.stage.kwok.x-k8s.io/delay": "%ds" % (job["runtime_s"] // scale)}},
+                "spec": {
+                    "restartPolicy": "Never",
+                    # Keeps CPU jobs off the GPU nodes, so capacity is exactly the CPU quota.
+                    "nodeSelector": {"billy-kube/node-type": "cpu"},
+                    "containers": [{"name": "sim", "image": "sim", "resources": {
+                        "requests": {"cpu": str(cpu), "memory": "%dGi" % (cpu * 2)}}}],
+                },
+            },
+        },
+    }
+
+
+def replay(api, jobs, params):
+    """Submit the jobs on schedule, wait for them, return what was observed."""
+    teams, scale = params["entitlement_cpu"], params["time_scale"]
+    watch, poll = WorkloadWatch(api), BorrowedPoll(api, teams)
+    created, errors = {}, []
+
+    def submit(job):
+        try:
+            got = api.call("POST", "/apis/batch/v1/namespaces/%s/jobs" % job["team"], job_manifest(job, scale))
+            created[job["id"]] = (got["metadata"]["uid"], got["metadata"]["creationTimestamp"])
+        except Exception as e:  # reported below; the job then counts as missing
+            errors.append("%s: %s" % (job["id"], e))
+
+    t0 = int(time.time()) + 3  # a whole second, like the API's timestamps
+    with ThreadPoolExecutor(16) as pool:
+        # On schedule whatever the grid is doing: waiting for it to catch up
+        # would hide the very queueing this measures.
+        for job in jobs:
+            time.sleep(max(0, t0 + job["t"] / scale - time.time()))
+            pool.submit(submit, job)
+    for e in errors[:5]:
+        log("submit failed: %s" % e)
+    deadline = t0 + 4 * params["hours"] * 3600 / scale
+    while len(watch.finished) < len(created) and watch.is_alive() and time.time() < deadline:
+        time.sleep(1)
+    time.sleep(3)  # the last status updates
+    watch.stop()
+    poll.done.set()
+    poll.join(30)
+    return observe.job_records(jobs, created, watch.history, t0, scale), poll.peak, watch.complete and poll.complete
+
+
+def kv_line(record, values):
+    def show(v):
+        return "%.4f" % v if isinstance(v, float) else v
+    return "%s %s" % (record, " ".join("%s=%s" % (k, show(v)) for k, v in values.items()))
+
+
+def metric_lines(records, params, config):
+    return [kv_line("metric", dict(name=name, **values))
+            for name, values in metrics.summarise(records, params, reserved=config.get("reserved"))]
+
+
+def run_one(api, name, config, params, seed, out_root):
+    jobs = tracegen.generate(params, seed)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out = out_root / ("%s-%s-%s-s%d" % (stamp, params["name"], name, seed))
+    env = subprocess.run([str(REPO / "scripts/env-record.sh"), "k1-%s-%s" % (params["name"], name)],
+                         check=True, capture_output=True, text=True, cwd=REPO).stdout.strip()
+    log("%s: %d jobs, about %d min plus draining" % (out.name, len(jobs), params["hours"] * 60 / params["time_scale"]))
+    clean(params["entitlement_cpu"])
+    specs = configure(api, config, params["entitlement_cpu"])
+    records, borrowed, complete = replay(api, jobs, params)
+    results = checks.check_run(records, params, config["expect"], borrowed, queue_specs(api) == specs, complete)
+    passed = all(ok for _, ok, _ in results)
+
+    load = tracegen.offered_load(params, jobs)
+    lines = [env, kv_line("run", dict(config=name, trace=params["name"], seed=seed, digest=tracegen.digest(jobs),
+                                      jobs=len(jobs), time_scale=params["time_scale"],
+                                      **{"load_" + t: v for t, v in load.items()}))]
+    lines += ["check name=%s result=%s%s" % (n, "pass" if ok else "fail", detail and " " + detail) for n, ok, detail in results]
+    if dict((n, ok) for n, ok, _ in results)["all-jobs-finished"]:
+        lines += metric_lines(records, params, config)
+    lines.append("summary result=%s" % ("pass" if passed else "fail"))
+    out.mkdir(parents=True)
+    (out / "run.txt").write_text("\n".join(lines) + "\n")
+    header = {"params": params, "seed": seed, "digest": tracegen.digest(jobs), "config": config}
+    (out / "trace.jsonl").write_text("\n".join(map(json.dumps, [header] + jobs)) + "\n")
+    (out / "jobs.jsonl").write_text("\n".join(json.dumps(r) for r in records) + "\n")
+    print("\n".join(lines[1:]), flush=True)
+    return passed
+
+
+def recompute(run_dir):
+    header = json.loads((run_dir / "trace.jsonl").read_text().splitlines()[0])
+    records = [json.loads(line) for line in (run_dir / "jobs.jsonl").read_text().splitlines()]
+    print("\n".join(metric_lines(records, header["params"], header["config"])))
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--trace", type=Path, default=HERE / "traces/q1.json")
+    p.add_argument("--configs", default="strict,borrow")
+    p.add_argument("--seeds", default="1,2,3")
+    p.add_argument("--out", type=Path, default=K1_DIR / "results/m2")
+    p.add_argument("--recompute", type=Path, metavar="RUN_DIR")
+    a = p.parse_args()
+    if a.recompute:
+        return recompute(a.recompute)
+    if not kubectl("config", "current-context").strip().endswith("-grid"):
+        sys.exit("refusing to run: kubectl doesn't point at a grid cluster (use harness/run.sh)")
+    params = json.loads(a.trace.read_text())
+    configs = {c: json.loads((HERE / "configs" / (c + ".json")).read_text()) for c in a.configs.split(",")}
+    api, ok = Api(), True
+    try:
+        for seed in map(int, a.seeds.split(",")):
+            for name, config in configs.items():
+                ok = run_one(api, name, config, params, seed, a.out) and ok
+        clean(params["entitlement_cpu"])
+        kubectl("apply", "--server-side", "--force-conflicts", "-f", str(K1_DIR / "manifests/cluster-queues.yaml"))
+    finally:
+        api.close()
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

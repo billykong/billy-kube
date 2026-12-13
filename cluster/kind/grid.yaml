@@ -2,6 +2,21 @@
 # grid is KWOK nodes, added by projects/k1-research-grid/scripts/nodes.sh.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
+# The controller manager removes a finalizer from each pod as it finishes, one
+# API call per pod. At the default 20 calls a second, jobs that finish together
+# wait for each other, which shows up as jobs running too long.
+kubeadmConfigPatches:
+  - |
+    apiVersion: kubeadm.k8s.io/v1beta4
+    kind: ClusterConfiguration
+    controllerManager:
+      extraArgs:
+        - name: enable-hostpath-provisioner # kind's own setting; a patch replaces the list
+          value: "true"
+        - name: kube-api-qps
+          value: "300"
+        - name: kube-api-burst
+          value: "500"
 nodes:
   - role: control-plane
     image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5

@@ -1,0 +1,358 @@
+"""Tests for the K1 harness on hand-made inputs with known answers (K1-36).
+
+Inputs are chosen so that a plausible wrong formula gives a different number;
+the comment on each says which. Run: python3 harness_test.py
+"""
+
+import copy
+import json
+import unittest
+from pathlib import Path
+
+import checks
+import compare
+import metrics
+import observe
+import tracegen
+
+HERE = Path(__file__).parent
+H = 3600
+ENT = {"a": 320, "b": 320}  # 10 nodes each, a 640 CPU grid
+
+
+def job(id, team, nodes, submitted, *intervals, tier="research", runtime=None):
+    """A record in trace hours; each interval is (start, end[, outcome])."""
+    iv = [[i[0] * H, i[1] * H, i[2] if len(i) > 2 else "finished"] for i in intervals]
+    runtime = runtime if runtime is not None else (intervals[-1][1] - intervals[-1][0] if intervals else 1)
+    return {"id": id, "team": team, "tier": tier, "nodes": nodes, "t": submitted * H,
+            "submitted": submitted * H, "runtime_s": runtime * H, "intervals": iv}
+
+
+class WaitTest(unittest.TestCase):
+    def test_wait_is_submission_to_first_admission(self):
+        # 60 s wait. Finish minus submission would be 2 h more.
+        r = job("j", "a", 1, 1, (1 + 60 / H, 3))
+        self.assertAlmostEqual(metrics.wait_h(r) * H, 60)
+
+    def test_eviction_counts_as_delay_not_wait(self):
+        # Waits 1 h, runs 2 h, is evicted, waits 1 h, runs its full 3 h.
+        # Using the last admission for the wait would give 4.
+        r = job("j", "a", 1, 0, (1, 3, "evicted"), (4, 7))
+        self.assertEqual(metrics.wait_h(r), 1)
+        self.assertEqual(metrics.delay_h(r), 4)
+
+    def test_percentile_is_nearest_rank(self):
+        values = list(range(200, 0, -1))  # unsorted on purpose
+        self.assertEqual(metrics.percentile(values, 50), 100)  # interpolation gives 100.5
+        self.assertEqual(metrics.percentile(values, 99), 198)
+        self.assertEqual(metrics.percentile([7], 99), 7)
+        self.assertEqual(metrics.percentile([1, 9], 50), 1)
+
+    def test_waits_count_jobs_submitted_in_the_window(self):
+        params = {"warmup_hours": 1, "hours": 4, "entitlement_cpu": ENT}
+        records = [job("warmup", "a", 1, 0, (3, 4)),       # submitted too early: not counted
+                   job("late", "a", 1, 3, (10, 11))]       # started after the window: still counted
+        got = dict((m, kv) for m, kv in metrics.summarise(records, params) if m == "queue_wait_h")
+        self.assertEqual((got["queue_wait_h"]["n"], got["queue_wait_h"]["max"]), (1, 7))
+
+
+class UsageTest(unittest.TestCase):
+    def test_utilisation_weights_by_time_and_size_and_clips(self):
+        # Window 1-3 h on 640 CPU. 320 CPU for all of it (started earlier, ends
+        # later) and 320 for half: 75%. Counting jobs or whole run times differs.
+        records = [job("x", "a", 10, 0, (0, 9)), job("y", "b", 10, 2, (2, 5))]
+        self.assertAlmostEqual(metrics.utilisation(metrics.timeline(records, 1 * H, 3 * H), 640), 0.75)
+
+    def test_share_above_one_means_borrowing(self):
+        records = [job("x", "a", 15, 0, (0, 2))]
+        s = metrics.timeline(records, 0, 2 * H)
+        self.assertAlmostEqual(metrics.share_of_entitlement(s, "a", 320), 1.5)
+        self.assertEqual(metrics.share_of_entitlement(s, "b", 320), 0)
+
+    def test_thrown_away_is_evicted_work_only_in_cpu_hours(self):
+        # 2 nodes x 32 CPU x 1.5 h = 96. Forgetting nodes gives 48; adding the
+        # finished attempt gives 288. The window clips the first 0.5 h.
+        records = [job("j", "a", 2, 0, (0.5, 2.5, "evicted"), (3, 6))]
+        self.assertAlmostEqual(metrics.thrown_away_cpu_h(records, 1 * H, 8 * H), 96)
+
+    def test_jobs_completed_counts_finishes_in_the_window(self):
+        records = [job("early", "a", 1, 0, (0, 0.5)), job("in", "a", 1, 0, (0, 2)), job("late", "a", 1, 3, (3, 5)),
+                   job("evicted", "a", 1, 1, (1, 2, "evicted"), (4, 6))]
+        params = {"warmup_hours": 1, "hours": 4, "entitlement_cpu": ENT}
+        self.assertEqual(dict(metrics.summarise(records, params))["grid"]["jobs_completed"], 1)
+
+    def test_reserved_idle(self):
+        # 64 CPU reserved for 4 h. Urgent uses 32 for 1 h and 96 for 1 h:
+        # idle = 32 + 0 + 128 = 160. Netting the overuse off would give 128.
+        records = [job("u1", "a", 1, 0, (0, 1), tier="urgent"), job("u2", "a", 3, 1, (1, 2), tier="urgent"),
+                   job("r", "a", 5, 0, (0, 4))]
+        self.assertAlmostEqual(metrics.reserved_idle_cpu_h(records, 0, 4 * H, "urgent", 64), 160)
+
+
+class EarlyReleaseTest(unittest.TestCase):
+    """Kueue gives quota back pod by pod, before the job is Finished."""
+    # 10 nodes for 0-4 h: 4 given back at 2 h, 3 more at 3 h, the last 3 at 4 h.
+    early = dict(job("x", "a", 10, 0, (0, 4)), released=[[2 * H, 4], [3 * H, 7]])
+
+    def test_quota_goes_back_in_steps(self):
+        self.assertEqual(metrics.quota_changes(self.early),
+                         [(0, 320), (2 * H, -128), (3 * H, -96), (4 * H, -96)])
+
+    def test_usage_and_demand_both_shrink(self):
+        # 2 h x 320 + 1 h x 192 + 1 h x 96 = 928 of 640 x 4. Holding it all to the end gives 0.5.
+        s = metrics.timeline([self.early], 0, 4 * H)
+        self.assertAlmostEqual(metrics.utilisation(s, 640), 928 / 2560)
+        self.assertEqual([d["a"] for _, _, d in s], [320, 192, 96])
+        self.assertAlmostEqual(metrics.entitlement_met(s, "a", 320), 1)  # nothing is owed to completed pods
+
+    def test_the_next_job_may_use_returned_quota(self):
+        # y takes the 4 returned nodes at 2 h: a holds exactly its quota, not 128 over.
+        y = job("y", "a", 4, 0, (2, 5))
+        self.assertEqual(checks.peaks([self.early, y], ENT)["over_quota"]["a"], 0)
+        # ...and one node more than was returned is still caught.
+        self.assertEqual(checks.peaks([self.early, dict(y, nodes=5)], ENT)["over_quota"]["a"], 32)
+
+    def test_a_job_admitted_again_holds_only_what_is_left(self):
+        r = dict(job("x", "a", 10, 0, (0, 2, "evicted"), (3, 4)), released=[[1 * H, 4]])
+        self.assertEqual(metrics.quota_changes(r), [(0, 320), (1 * H, -128), (2 * H, -192), (3 * H, 192), (4 * H, -192)])
+
+
+class FairnessTest(unittest.TestCase):
+    def test_quiet_team_is_not_treated_unfairly(self):
+        # b wants 1 node and gets it at once; a holds 19. Nobody is owed more.
+        records = [job("x", "a", 19, 0, (0, 2)), job("y", "b", 1, 0, (0, 2))]
+        s = metrics.timeline(records, 0, 2 * H)
+        self.assertEqual(metrics.entitlement_met(s, "b", 320), 1)
+        self.assertEqual(metrics.jain_by_window(records, 0, 2 * H, ENT, 1), [1, 1])
+
+    def test_borrowing_earlier_does_not_hide_a_shortfall(self):
+        # b holds 20 nodes for 1 h (twice its quota), then waits for 1 h wanting
+        # 10. On average it held exactly its quota; it was still short for 1 h.
+        records = [job("x", "b", 20, 0, (0, 1)), job("y", "b", 10, 1, (2, 3))]
+        s = metrics.timeline(records, 0, 2 * H)
+        self.assertAlmostEqual(metrics.share_of_entitlement(s, "b", 320), 1)
+        self.assertAlmostEqual(metrics.entitlement_met(s, "b", 320), 0.5)
+
+    def test_an_evicted_job_is_still_owed_its_quota(self):
+        records = [job("x", "a", 10, 0, (0, 1, "evicted"), (2, 3))]
+        self.assertAlmostEqual(metrics.entitlement_met(metrics.timeline(records, 0, 2 * H), "a", 320), 0.5)
+
+    def test_team_with_no_demand_is_left_out(self):
+        records = [job("x", "a", 1, 0, (0, 1))]
+        self.assertIsNone(metrics.entitlement_met(metrics.timeline(records, 0, H), "b", 320))
+        self.assertEqual(metrics.jain_by_window(records, 0, H, ENT, 1), [])
+
+    def test_jain(self):
+        self.assertAlmostEqual(metrics.jain([1, 1, 1]), 1)
+        self.assertAlmostEqual(metrics.jain([1, 0, 0]), 1 / 3)
+        self.assertAlmostEqual(metrics.jain([1, 0.5]), 0.9)
+
+    def test_windows_show_what_the_whole_run_hides(self):
+        # Each team is starved for one of the two hours: equal over 2 h, unfair in each.
+        records = [job("x", "a", 20, 0, (0, 1)), job("y", "b", 20, 0, (1, 2)), job("z", "a", 10, 1, (2, 3))]
+        self.assertEqual([round(v, 2) for v in metrics.jain_by_window(records, 0, 2 * H, ENT, 1)], [0.5, 0.5])
+        self.assertAlmostEqual(metrics.jain_by_window(records, 0, 2 * H, ENT, 2)[0], 1)
+
+
+def workload(**conds):
+    """A Workload version; each condition is (status, HH:MM:SS)."""
+    return {"status": {"conditions": [
+        {"type": k, "status": s, "lastTransitionTime": "2026-01-01T%sZ" % t} for k, (s, t) in conds.items()]}}
+
+
+class ObserveTest(unittest.TestCase):
+    T0 = observe.epoch("2026-01-01T10:00:00Z")
+
+    def test_history_keeps_attempts_the_final_state_forgets(self):
+        versions = [
+            workload(),
+            workload(Admitted=("True", "10:00:05")),
+            workload(Admitted=("True", "10:00:05")),  # unrelated update, not a new attempt
+            workload(Admitted=("False", "10:00:20")),
+            workload(Admitted=("True", "10:00:30")),
+            workload(Admitted=("True", "10:00:30"), Finished=("True", "10:00:50")),
+            workload(Admitted=("True", "10:00:30"), Finished=("True", "10:00:50")),
+        ]
+        got = [[a - self.T0, b - self.T0, o] for a, b, o in observe.run_intervals(versions)]
+        self.assertEqual(got, [[5, 20, "evicted"], [30, 50, "finished"]])
+        self.assertEqual(len(observe.run_intervals(versions[-1:])), 1)  # why the watch is needed
+
+    def test_early_releases_use_the_api_servers_write_time(self):
+        def version(count, at):
+            w = workload(Admitted=("True", "10:00:05"))
+            w["status"]["reclaimablePods"] = [{"name": "main", "count": count}] if count else []
+            w["metadata"] = {"managedFields": [
+                {"manager": "kueue-admission", "time": "2026-01-01T10:00:59Z"},
+                {"manager": "kueue-reclaimable-pods", "time": "2026-01-01T%sZ" % at}]}
+            return w
+        versions = [version(0, "10:00:05"), version(3, "10:00:15"), version(3, "10:00:15"), version(7, "10:00:16")]
+        trace = [{"id": "j", "t": 0, "team": "a", "tier": "research", "nodes": 8, "runtime_s": 600}]
+        r = observe.job_records(trace, {"j": ("u", "2026-01-01T10:00:00Z")}, {"u": versions}, self.T0, 60)[0]
+        self.assertEqual(r["released"], [[900, 3], [960, 7]])
+
+    def test_cpu_quantities(self):
+        self.assertEqual([observe.cpus(q) for q in (2400, "1600", "2k", "1.6k", "500m", "0")], [2400, 1600, 2000, 1600, 0.5, 0])
+
+    def test_records_use_trace_time_and_creation_time(self):
+        trace = [{"id": "j", "t": 60.0, "team": "a", "tier": "research", "nodes": 1, "runtime_s": 600}]
+        history = {"uid": [workload(Admitted=("True", "10:00:05")), workload(Admitted=("True", "10:00:05"), Finished=("True", "10:00:15"))]}
+        r = observe.job_records(trace, {"j": ("uid", "2026-01-01T10:00:02Z")}, history, self.T0, 60)[0]
+        self.assertEqual((r["submitted"], r["intervals"]), (120, [[300, 900, "finished"]]))
+
+    def test_unfinished_and_missing_jobs_stay_visible(self):
+        trace = [{"id": i, "t": 0, "team": "a", "tier": "research", "nodes": 1, "runtime_s": 60} for i in ("run", "gone")]
+        history = {"u": [workload(Admitted=("True", "10:00:05"))]}
+        run, gone = observe.job_records(trace, {"run": ("u", "2026-01-01T10:00:00Z")}, history, self.T0, 60)
+        self.assertEqual(run["intervals"], [[300, None, "running"]])
+        self.assertEqual((gone["submitted"], gone["intervals"]), (None, []))
+
+
+class CheckTest(unittest.TestCase):
+    """Each check must fail when the thing it names is broken."""
+    PARAMS = {"time_scale": 60, "entitlement_cpu": ENT}
+    STRICT = {"borrowing": "none", "evictions": "none", "quota_binds": True}
+    BORROW = {"borrowing": "some", "evictions": "none"}
+    # a fills its quota; its second job waits although b's half is empty.
+    strict_run = [job("x", "a", 10, 0, (0, 1)), job("y", "a", 5, 0, (1, 2))]
+    borrow_run = [job("x", "a", 10, 0, (0, 1)), job("y", "a", 5, 0, (0, 1))]
+
+    def failed(self, records, expect, borrowed=0, spec=True, watch=True):
+        result = checks.check_run(records, self.PARAMS, expect, {"a": borrowed, "b": 0}, spec, watch)
+        return [name for name, ok, _ in result if not ok]
+
+    def test_sound_runs_pass(self):
+        self.assertEqual(self.failed(self.strict_run, self.STRICT), [])
+        self.assertEqual(self.failed(self.borrow_run, self.BORROW, borrowed=160), [])
+
+    def test_borrowing_run_without_borrowing_fails(self):
+        self.assertEqual(self.failed(self.strict_run, self.BORROW), ["policy-borrowing"])
+
+    def test_strict_run_with_borrowing_fails(self):
+        self.assertEqual(self.failed(self.borrow_run, self.STRICT, borrowed=160), ["policy-borrowing", "policy-quota-binds"])
+
+    def test_the_two_borrowing_sources_must_agree(self):
+        self.assertIn("policy-borrowing", self.failed(self.borrow_run, self.BORROW, borrowed=0))
+        self.assertIn("policy-borrowing", self.failed(self.strict_run, self.BORROW, borrowed=160))
+        self.assertIn("policy-borrowing", self.failed(self.borrow_run, self.STRICT, borrowed=0))
+        self.assertIn("policy-borrowing", self.failed(self.strict_run, self.STRICT, borrowed=160))
+
+    def test_strict_run_where_no_quota_was_reached_fails(self):
+        self.assertEqual(self.failed(self.strict_run[:1], self.STRICT), ["policy-quota-binds"])
+
+    def test_waiting_for_a_full_grid_is_not_a_quota_binding(self):
+        full = [job("x", "a", 10, 0, (0, 1)), job("z", "b", 10, 0, (0, 1)), job("y", "a", 5, 0, (1, 2))]
+        self.assertEqual(self.failed(full, self.STRICT), ["policy-quota-binds"])
+
+    def test_waiting_within_quota_is_not_a_quota_binding(self):
+        slow = [job("x", "a", 5, 0, (1, 2))]  # room in its quota and the grid, admitted late
+        self.assertEqual(self.failed(slow, self.STRICT), ["policy-quota-binds"])
+
+    def test_an_evicted_job_waits_again(self):
+        # y is admitted at once, evicted, then held back by a's full quota.
+        records = [job("y", "a", 5, 0, (0, 1, "evicted"), (2, 3)), job("x", "a", 10, 1, (1, 2))]
+        self.assertEqual(self.failed(records, dict(self.STRICT, evictions="some")), [])
+
+    def test_evictions(self):
+        evicted = [job("x", "a", 10, 0, (0, 1, "evicted"), (1, 2)), job("y", "a", 5, 0, (2, 3))]
+        self.assertEqual(self.failed(evicted, self.STRICT), ["policy-evictions"])
+        self.assertEqual(self.failed(self.strict_run, dict(self.STRICT, evictions="some")), ["policy-evictions"])
+
+    def test_unsound_runs_fail(self):
+        lost = self.strict_run + [dict(job("w", "a", 1, 0), submitted=None)]
+        self.assertEqual(self.failed(lost, self.STRICT), ["all-jobs-finished"])
+        self.assertIn("all-jobs-finished", self.failed([], self.STRICT))
+        late = copy.deepcopy(self.strict_run)
+        late[1]["t"] -= 3 * 60  # meant to be submitted 3 real seconds earlier
+        self.assertEqual(self.failed(late, self.STRICT), ["submitted-on-time"])
+        slow = copy.deepcopy(self.strict_run)
+        slow[0]["runtime_s"] -= 5 * 60  # held its quota 5 real seconds too long
+        self.assertEqual(self.failed(slow, self.STRICT), ["grid-keeps-up"])
+        self.assertEqual(self.failed(self.strict_run, self.STRICT, spec=False), ["policy-unchanged-during-run"])
+        self.assertEqual(self.failed(self.strict_run, self.STRICT, watch=False), ["observation-complete"])
+        over = self.borrow_run + [job("z", "b", 10, 0, (0, 1))]
+        self.assertEqual(self.failed(over, self.BORROW, borrowed=160), ["within-capacity"])
+
+
+class TraceTest(unittest.TestCase):
+    params = json.loads((HERE / "traces/q1.json").read_text())
+
+    def test_seed_decides_the_trace(self):
+        one = tracegen.generate(self.params, 1)
+        self.assertEqual(one, tracegen.generate(self.params, 1))
+        self.assertNotEqual(tracegen.digest(one), tracegen.digest(tracegen.generate(self.params, 2)))
+
+    def test_streams_are_independent(self):
+        louder = copy.deepcopy(self.params)
+        louder["streams"][0]["rate_factor"] = 10
+        others = lambda p: [j for j in tracegen.generate(p, 1) if j["team"] != "equities"]
+        self.assertEqual(others(self.params), others(louder))
+
+    def test_offered_load_matches_the_request_at_any_run_time(self):
+        # Long enough for the average to settle. Ignoring the clipping, or
+        # leaving the rate fixed while run times change, misses by far more.
+        for median in (20, 60, 180):
+            p = copy.deepcopy(self.params)
+            p["hours"] = 4000
+            p["streams"][0]["runtime_minutes"]["median"] = median
+            load = tracegen.offered_load(p, tracegen.generate(p, 1))
+            for stream in p["streams"]:
+                self.assertAlmostEqual(load[stream["team"]], stream["load"], delta=0.06 * stream["load"])
+
+    def test_run_times_vary_within_their_limits(self):
+        times = [j["runtime_s"] / 60 for j in tracegen.generate(dict(self.params, hours=400), 1) if j["team"] == "equities"]
+        self.assertEqual((min(times), max(times)), (5, 240))
+        self.assertAlmostEqual(metrics.percentile(times, 50), 60, delta=3)
+
+    def test_loud_team_sends_more_jobs(self):
+        p = copy.deepcopy(self.params)
+        p["hours"] = 400
+        count = lambda: sum(j["team"] == "equities" for j in tracegen.generate(p, 1))
+        before = count()
+        p["streams"][0]["rate_factor"] = 10
+        self.assertAlmostEqual(count() / before, 10, delta=1)
+
+    def test_configs_are_complete(self):
+        for path in sorted((HERE / "configs").glob("*.json")):
+            c = json.loads(path.read_text())
+            self.assertTrue(c["about"] and isinstance(c["patch"], list), path.name)
+            self.assertIn(c["expect"]["borrowing"], ("some", "none"), path.name)
+            self.assertIn(c["expect"]["evictions"], ("some", "none"), path.name)
+
+
+def run_file(config, seed, util, result="pass", digest=None, dirty=0):
+    return "\n".join([
+        "env git_commit=abc git_dirty=%d env_type=wsl2" % dirty,
+        "run config=%s trace=q1 seed=%d digest=%s" % (config, seed, digest or "d%d" % seed),
+        "metric name=grid utilisation=%s" % util,
+        "summary result=%s" % result,
+    ])
+
+
+class CompareTest(unittest.TestCase):
+    def table(self, *files):
+        return compare.report([compare.parse(f, "f%d" % i) for i, f in enumerate(files)], ["strict", "borrow"])
+
+    def test_medians_spread_and_paired_difference(self):
+        # Seeds differ more than policies do. Per-seed differences are .1 .2 .3,
+        # median .2; subtracting the medians (.8 - .5) would claim .3.
+        text = self.table(run_file("strict", 1, 0.5), run_file("strict", 2, 0.2), run_file("strict", 3, 0.7),
+                          run_file("borrow", 1, 0.8), run_file("borrow", 2, 0.4), run_file("borrow", 3, 0.8))
+        self.assertIn("| grid utilisation | 0.500 (0.200 to 0.700) | 0.800 (0.400 to 0.800) | +0.200 (+0.100 to +0.300) |", text)
+
+    def test_failed_runs_are_left_out_and_named(self):
+        text = self.table(run_file("strict", 1, 0.5), run_file("borrow", 1, 0.9, result="fail"))
+        self.assertIn("f1", text)
+        self.assertNotIn("0.900", text)
+
+    def test_few_runs_and_dirty_code_are_flagged(self):
+        text = self.table(run_file("strict", 1, 0.5, dirty=1), run_file("borrow", 1, 0.6))
+        self.assertIn("fewer than 3", text)
+        self.assertIn("uncommitted", text)
+
+    def test_different_traces_are_not_paired(self):
+        with self.assertRaises(SystemExit):
+            self.table(run_file("strict", 1, 0.5), run_file("borrow", 1, 0.6, digest="other"))
+
+
+if __name__ == "__main__":
+    unittest.main()

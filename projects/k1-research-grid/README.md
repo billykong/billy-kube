@@ -4,17 +4,44 @@ Share one batch grid between research teams so that idle capacity gets used, urg
 
 Requirements and status: [docs/prd/projects/k1-research-compute-grid.md](../../docs/prd/projects/k1-research-compute-grid.md).
 
-**Status:** milestone 1 (grid and queues) done. That part is plumbing: it shows the grid behaves as configured. What K1 is for is answering three decision questions (should teams lend idle quota, what does urgent work cost, does fair sharing stop the loudest team) from recorded runs; see the PRD. Next is the measurement harness (M2).
+**Status:** milestones 1 (grid and queues) and 2 (measurement harness) are built, with a first result for Q1. Next is M3: reclaim by preemption, which Q1 needs for its full answer.
 
-## Hypothesis
+## Questions
 
-On a grid shared by three teams with uneven, bursty demand:
+The PRD has the full questions, with predictions written before any run. In short:
 
-1. **Borrowing** inside a cohort raises utilisation over strict per-team quotas, without raising the owning team's queue wait, provided lent capacity can be reclaimed by preemption.
-2. **Priority tiers** get urgent ("pre-open") jobs admitted within seconds, at a measurable cost in preempted work.
-3. **Fair sharing** keeps a team that submits 10x more jobs to its weighted share; usage-decay admission (Slurm-style fair share) does better for teams with long jobs.
-4. **All-or-nothing admission** prevents the deadlock the default scheduler produces with multi-worker jobs.
-5. With no queueing layer, the loudest team wins.
+1. **Q1:** should teams lend idle quota to each other? First result below; reclaim and the sweep are still to come.
+2. **Q2:** what does urgent work cost, and who should pay for it? Not started.
+3. **Q3:** does fair sharing stop the loudest team from winning? Not started.
+
+## Q1, first look: strict quotas against borrowing
+
+**On this trace, borrowing helped the busy team a lot and cost the lenders almost nothing. Both of the predictions tested here were wrong.** This isn't the full answer to Q1: reclaim by preemption isn't built yet (M3), and the borrower's job length hasn't been swept (M4).
+
+Equities asks for about 1.2 times its quota all day. Futures and options are quieter and submit in bursts. Each trace lasts 8 hours (the first is warm-up), and each policy replays the same three traces. Times are trace time; cells are the median of three seeds (min to max).
+
+| | Strict quotas | Borrowing, no reclaim | Difference, per seed |
+| --- | --- | --- | --- |
+| Grid utilisation | 70% (61 to 76) | 77% (70 to 82) | +6.6 points (+6.5 to +8.8) |
+| Equities p99 wait (borrower) | 3.68 h (1.88 to 3.78) | 0.20 h (0.17 to 0.25) | -3.52 h (-3.58 to -1.63) |
+| Futures p99 wait (lender) | 0.28 h (0 to 0.63) | 0.18 h (0 to 0.22) | -0.07 h (-0.45 to 0) |
+| Options p99 wait (lender) | 0.80 h (0.65 to 1.02) | 0.22 h (0.05 to 0.23) | -0.60 h (-0.80 to -0.57) |
+
+| Prediction | Result |
+| --- | --- |
+| Borrowing raises utilisation by 15-30% | **Below the range.** 9%, 14% and 9% relative to strict quotas, for seeds 1 to 3 |
+| Without reclaim, the lender's p99 wait grows to about the borrower's job length (median 1 h) | **Wrong here.** It fell or stayed at zero in every seed |
+
+**Why the lenders weren't hurt.** Comparing each lender job with itself under the other policy, 21 of 561 started more than a minute later with borrowing, and the worst by 13 minutes. Two things explain it:
+
+- The grid had less than four nodes free only 7-16% of the time, so a lender rarely found its quota in use.
+- When it did, it waited for the *next* job to finish, not for a whole job. With about 40 running, one finishes every one to two minutes of trace time.
+
+The lenders also burst past their own quotas, so they gained from borrowing too.
+
+**What this doesn't show.** The grid was never under sustained pressure. With busier lenders, or a borrower running a few large, long jobs, the predicted harm could still appear; that's what the M4 sweep is for. Bursts make the lenders' actual load vary by seed (futures 0.24 to 0.69 of its quota). With 41 to 143 jobs per team and run, p99 is close to the single worst wait.
+
+The full table comes from `make k1-compare`. The runs are in `results/m2/`, all from commit `8cb0a99`.
 
 ## Setup
 
@@ -45,12 +72,29 @@ The three nominal quotas add up to the 6400 CPUs of the simulated CPU nodes; mem
 ```bash
 make k1-up        # cluster, Kueue, KWOK, 216 fake nodes, queues (about 1.5-3.5 min)
 make k1-verify    # milestone 1 checks, saved to results/verify-<timestamp>.txt
+make k1-run       # replay a trace per policy and seed, saved to results/m2/ (about 13 min per run)
+make k1-compare   # medians, spread and per-seed differences as a table
 make k1-down
 ```
+
+`make k1-run` takes `K1_TRACE`, `K1_CONFIGS` and `K1_SEEDS` (defaults `q1`, `strict,borrow` and `1,2,3`). It deletes all Jobs in the team namespaces first. Don't run `k1-verify` at the same time.
 
 `K1_CPU_NODES` and `K1_GPU_NODES` resize the simulated grid (`make k1-nodes`); the quotas assume the defaults. `K1_CLUSTER` changes the cluster name. The scripts use a kubeconfig holding only the grid cluster, so they can't act on another cluster by accident.
 
 **Resources:** the grid uses about 2 GB of memory with 216 fake nodes. On a 16 GB WSL2 machine, stop other kind clusters first.
+
+## How a run is measured
+
+`harness/` replays a seeded trace against the grid and works out the metrics from the API objects' own timestamps.
+
+- **Traces** (`tracegen.py`, `traces/`): each team's jobs come from their own random stream. Load is set as a fraction of the team's quota, so changing the run time doesn't change the load.
+- **Time runs 60 times faster**: a trace hour is a real minute. API timestamps are whole seconds, so a trace minute is the finest step any wait can show.
+- **Jobs are submitted on schedule**, however far behind the grid is. Waiting for it would hide the queueing.
+- **History comes from a watch.** Kueue overwrites a Workload's conditions when a job is evicted and admitted again, so the final state can't say how often it ran.
+- **A run has to prove itself** (`checks.py`). It fails if a job is lost, the grid falls behind, or the policy named on the run didn't take effect: nobody borrowed in a borrowing run, or a strict run where no quota ever held a job back. Borrowing is checked against Kueue's own figure too. Failed runs are left out of comparisons.
+- **The metrics are tested on made-up jobs with known answers** (`harness_test.py`, part of `make test`).
+
+`harness/run.sh --recompute <run dir>` works out the metrics again from a saved run.
 
 ## Milestone 1 checks
 
@@ -72,7 +116,7 @@ make k1-down
 | `gpu-job-on-gpu-flavor` | A GPU job is assigned `sim-gpu` and lands on GPU nodes |
 | `real-job-on-real-flavor` | A busybox job runs on the kind worker through the `futures` queue |
 
-All 17 passed on three consecutive runs against a cluster rebuilt from scratch on WSL2 (`results/verify-*.txt`, each starting with its environment record).
+All 17 passed on three consecutive runs against a cluster rebuilt from scratch on WSL2 on 2026-11-24 (`results/verify-*.txt`, each starting with its environment record). Known issue: on 2026-12-11, `borrow-idle-quota` failed on three runs in a row. The harness doesn't rely on these checks.
 
 ## Findings so far
 
@@ -81,11 +125,17 @@ All 17 passed on three consecutive runs against a cluster rebuilt from scratch o
 - **Admission policies apply to cluster admins too.** The queue-name guard needs no RBAC changes and can't be skipped by the person running the tests, so the negative controls are real.
 - **Neither of KWOK's ready-made pod-complete stages fits a trace.** The "fast" one completes pods at once; the "general" one reads a delay annotation but adds up to 5 s of random jitter. K1's stage reads the annotation with no jitter, so run times are exact.
 
+- **Kueue gives quota back pod by pod.** When a pod completes, its quota can go to the next job seconds before its own job is marked Finished (`reclaimablePods` in the Workload's status). Counting quota as held until Finished made strict runs look up to 432 CPU over quota, and failed the first batch of runs.
+- **The controller manager's default limit of 20 API calls a second slows a simulated grid.** It makes a call for every finished pod, so jobs finishing together ran up to 7 s long. `cluster/kind/grid.yaml` raises the limit to 300, which brought the p99 down to 2 s.
+- **KWOK nodes need an address the cluster can route to.** By default they got KWOK's own pod IP, and after a restart kindnet crashed on it and took the pod network down. `scripts/nodes.sh` gives them the Docker network's gateway instead.
+
 ## Caveats
+
+- Traces are invented, not taken from a real grid, and every job is made of whole-node pods.
 
 - KWOK pods use no CPU or memory. Queue wait, fairness and utilisation are logical measures that depend on the policies and the trace, not on the host. Control-plane throughput does depend on the host, and belongs to K1a.
 - The pod guard trusts the Job controller's identity (`system:serviceaccount:kube-system:job-controller`). JobSet and other integrations (M3) will need their controllers added.
-- When `sim-cpu` is full, a CPU-only job can spill onto `sim-gpu` nodes (Kueue tries the next flavor). Realistic, but worth controlling in M4.
+- When `sim-cpu` is full, a CPU-only job can spill onto `sim-gpu` nodes (Kueue tries the next flavor). The harness pins its jobs to CPU nodes so that this can't happen in a measured run.
 
 ## Pinned versions
 
