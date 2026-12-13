@@ -190,6 +190,23 @@ class ObserveTest(unittest.TestCase):
         r = observe.job_records(trace, {"j": ("u", "2026-01-01T10:00:00Z")}, {"u": versions}, self.T0, 60)[0]
         self.assertEqual(r["released"], [[900, 3], [960, 7]])
 
+    def test_usage_timeline_follows_arrival_order(self):
+        def v(at, uid, team, pods, reclaimable=0, **conds):
+            w = workload(**conds)
+            w.update(at=at, uid=uid, team=team, pods=pods)
+            w["status"]["reclaimablePods"] = [{"name": "main", "count": reclaimable}] if reclaimable else []
+            return w
+        r, f = ("True", "10:00:01"), ("True", "10:00:09")
+        arrivals = [
+            v(1.0, "x", "a", 4, QuotaReserved=r),
+            v(1.2, "x", "a", 4, QuotaReserved=r, Admitted=r),       # no change in quota
+            v(2.0, "y", "a", 2, QuotaReserved=r),
+            v(8.5, "x", "a", 4, 3, QuotaReserved=r),                # 3 pods done
+            v(9.0, "x", "a", 4, 3, QuotaReserved=r, Finished=f),
+            v(9.1, "z", "b", 1, QuotaReserved=("False", "10:00:09")),  # never held quota
+        ]
+        self.assertEqual(observe.usage_timeline(arrivals, 32), {"a": [(1.0, 128), (2.0, 192), (8.5, 96), (9.0, 64)]})
+
     def test_cpu_quantities(self):
         self.assertEqual([observe.cpus(q) for q in (2400, "1600", "2k", "1.6k", "500m", "0")], [2400, 1600, 2000, 1600, 0.5, 0])
 
@@ -216,35 +233,65 @@ class CheckTest(unittest.TestCase):
     strict_run = [job("x", "a", 10, 0, (0, 1)), job("y", "a", 5, 0, (1, 2))]
     borrow_run = [job("x", "a", 10, 0, (0, 1)), job("y", "a", 5, 0, (0, 1))]
 
-    def failed(self, records, expect, borrowed=0, spec=True, watch=True):
-        result = checks.check_run(records, self.PARAMS, expect, {"a": borrowed, "b": 0}, spec, watch)
+    def observed(self, records, kueue=None):
+        """Timelines in real seconds, as a run records them. Kueue's agrees
+        with the records unless kueue ({team: [(time, CPU)]}) replaces it."""
+        usage, held = {}, dict.fromkeys(ENT, 0)
+        for t, team, change in sorted((t / 60, r["team"], d) for r in records for t, d in metrics.quota_changes(r)):
+            held[team] += change
+            usage.setdefault(team, []).append((t, held[team]))
+        agree = {team: [(t, max(0, v - ENT[team])) for t, v in steps] for team, steps in usage.items()}
+        return {"usage": usage, "kueue_borrowed": agree if kueue is None else kueue}
+
+    def failed(self, records, expect, kueue=None, spec=True, watch=True):
+        result = checks.check_run(records, self.PARAMS, expect, self.observed(records, kueue), spec, watch)
         return [name for name, ok, _ in result if not ok]
 
     def test_sound_runs_pass(self):
         self.assertEqual(self.failed(self.strict_run, self.STRICT), [])
-        self.assertEqual(self.failed(self.borrow_run, self.BORROW, borrowed=160), [])
+        self.assertEqual(self.failed(self.borrow_run, self.BORROW), [])
 
     def test_borrowing_run_without_borrowing_fails(self):
         self.assertEqual(self.failed(self.strict_run, self.BORROW), ["policy-borrowing"])
 
     def test_strict_run_with_borrowing_fails(self):
-        self.assertEqual(self.failed(self.borrow_run, self.STRICT, borrowed=160), ["policy-borrowing", "policy-quota-binds"])
+        self.assertEqual(self.failed(self.borrow_run, self.STRICT), ["policy-borrowing", "policy-quota-binds"])
 
     def test_the_two_borrowing_sources_must_agree(self):
-        self.assertIn("policy-borrowing", self.failed(self.borrow_run, self.BORROW, borrowed=0))
-        self.assertIn("policy-borrowing", self.failed(self.strict_run, self.BORROW, borrowed=160))
-        self.assertIn("policy-borrowing", self.failed(self.borrow_run, self.STRICT, borrowed=0))
-        self.assertIn("policy-borrowing", self.failed(self.strict_run, self.STRICT, borrowed=160))
+        # borrow_run: a is 160 CPU over quota for the first 60 s (1 trace hour).
+        self.assertIn("policy-borrowing", self.failed(self.borrow_run, self.BORROW, kueue={"a": [(0, 0)]}))
+        self.assertIn("policy-borrowing", self.failed(self.strict_run, self.BORROW, kueue={"a": [(0, 160)]}))
+        self.assertIn("policy-borrowing", self.failed(self.borrow_run, self.STRICT, kueue={"a": [(0, 0)]}))
+        self.assertIn("policy-borrowing", self.failed(self.strict_run, self.STRICT, kueue={"a": [(0, 160)]}))
 
-    def test_the_sources_must_agree_team_by_team(self):
-        # Seed 2's first borrowing run: the records saw 32 CPU more than Kueue.
-        # The old check passed it because both figures were above zero.
-        self.assertEqual(self.failed(self.borrow_run, self.BORROW, borrowed=128), ["policy-borrowing"])
-        self.assertEqual(self.failed(self.borrow_run, self.BORROW, borrowed=192), ["policy-borrowing"])
-        # Same peak, wrong team: b reports borrowing that the records give to a.
-        result = checks.check_run(self.borrow_run, self.PARAMS, self.BORROW, {"a": 0, "b": 160}, True, True)
-        self.assertEqual([(n, d) for n, ok, d in result if not ok],
-                         [("policy-borrowing", "expect=some peak_over_quota_cpu=160 kueue_reported_cpu=160 a=160/0 b=0/160")])
+    def test_a_lasting_difference_fails_even_when_both_borrowed(self):
+        # M2's seed 2: Kueue reported 32 CPU less than the records. The M2
+        # check passed it, because both figures were above zero.
+        self.assertEqual(self.failed(self.borrow_run, self.BORROW, kueue={"a": [(0, 128), (60, 0)]}), ["policy-borrowing"])
+        # Same amount, wrong team.
+        wrong = {"a": [(0, 0)], "b": [(0, 160), (60, 0)]}
+        self.assertEqual(self.failed(self.borrow_run, self.BORROW, kueue=wrong), ["policy-borrowing"])
+        result = checks.check_run(self.borrow_run, self.PARAMS, self.BORROW, self.observed(self.borrow_run, wrong), True, True)
+        detail = dict((n, d) for n, _, d in result)["policy-borrowing"]
+        self.assertIn("longest_disagreement_s=60.00", detail)
+
+    def test_kueue_may_lag_by_up_to_the_limit(self):
+        lag = checks.MAX_STATUS_LAG_S
+        on_time = {"a": [(0.5 * lag, 160), (60 + 0.5 * lag, 0)]}
+        late = {"a": [(1.5 * lag, 160), (60 + 1.5 * lag, 0)]}
+        self.assertEqual(self.failed(self.borrow_run, self.BORROW, kueue=on_time), [])
+        self.assertEqual(self.failed(self.borrow_run, self.BORROW, kueue=late), ["policy-borrowing"])
+
+    def test_disagreements(self):
+        # Quota 320. Kueue misses a 0.4 s step to 384, then reports 32 too few
+        # from 20 s for 5 s, then never reports the last 64.
+        usage = [(0, 320), (10, 384), (10.4, 320), (20, 400), (30, 384)]
+        kueue = [(0, 0), (20, 48), (25, 80), (30, 32)]
+        got = checks.disagreements(usage, kueue, 320)
+        self.assertEqual([(round(a, 1), round(s, 1), o, k) for a, s, o, k in got],
+                         [(10, 0.4, 64, 0), (20, 5, 80, 48), (30, float("inf"), 64, 32)])
+        # Changes at one moment count together: no zero-length disagreement.
+        self.assertEqual(checks.disagreements([(5, 400), (5, 320)], [(0, 0)], 320), [])
 
     def test_strict_run_where_no_quota_was_reached_fails(self):
         self.assertEqual(self.failed(self.strict_run[:1], self.STRICT), ["policy-quota-binds"])
@@ -280,7 +327,7 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(self.failed(self.strict_run, self.STRICT, spec=False), ["policy-unchanged-during-run"])
         self.assertEqual(self.failed(self.strict_run, self.STRICT, watch=False), ["observation-complete"])
         over = self.borrow_run + [job("z", "b", 10, 0, (0, 1))]
-        self.assertEqual(self.failed(over, self.BORROW, borrowed=160), ["within-capacity"])
+        self.assertEqual(self.failed(over, self.BORROW), ["within-capacity"])
 
 
 class TraceTest(unittest.TestCase):

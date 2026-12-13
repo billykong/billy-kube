@@ -5,9 +5,9 @@ kept up), and the policy the run is named after showed up in what happened. A
 configuration file says what to expect (see configs/*.json):
 
   borrowing   "some": a team held more than its quota; "none": no team did.
-              Either way, each team's peak must be the same in the records
-              and in Kueue's own ClusterQueue status, or the records are
-              missing something (or Kueue is).
+              Either way, Kueue's own ClusterQueue status must agree with
+              the Workloads moment by moment, apart from short lags, or the
+              records are missing something (or Kueue is).
   evictions   "some" or "none".
   quota_binds true: a job waited while the rest of the grid had room for it.
               Without this, a strict-quota run where nobody hit a quota would
@@ -19,6 +19,53 @@ from metrics import cpu, finished, percentile, quota_changes
 # Real seconds. API timestamps are whole seconds, so 1 s of each is rounding.
 MAX_SUBMIT_LAG_S = 2
 MAX_OVERHEAD_P99_S = 4
+# Real seconds that Kueue's ClusterQueue status may differ from the
+# Workloads at a stretch. It is updated after the Workloads, and may skip a
+# level that lasts less than this.
+MAX_STATUS_LAG_S = 1.0
+
+
+def disagreements(usage, borrowed, entitlement):
+    """[(start, seconds, records' CPU over quota, Kueue's)] for each stretch
+    where Kueue's borrowed figure differs from what the Workloads held over
+    the team's quota. Both are [(time, value)] steps; the values are those at
+    the start of the stretch. A stretch still open at the end never ends.
+    """
+    # By time only: each series keeps its own order within one moment.
+    steps = sorted([(t, 0, v) for t, v in usage] + [(t, 1, v) for t, v in borrowed], key=lambda s: s[:2])
+    now, out, start = [0, 0], [], None
+    for i, (t, source, v) in enumerate(steps):
+        now[source] = v
+        if i + 1 < len(steps) and steps[i + 1][0] == t:
+            continue  # take every change at one moment together
+        over = max(0, now[0] - entitlement)
+        if over != now[1] and start is None:
+            start = (t, over, now[1])
+        elif over == now[1] and start is not None:
+            out.append((start[0], t - start[0], start[1], start[2]))
+            start = None
+    if start is not None:
+        out.append((start[0], float("inf"), start[1], start[2]))
+    return out
+
+
+def borrowing_check(records, params, expect, observed):
+    """policy-borrowing: borrowing happened as expected, and Kueue's figure
+    agreed with the Workloads apart from lags up to MAX_STATUS_LAG_S."""
+    entitlements = params["entitlement_cpu"]
+    seen = max(peaks(records, entitlements)["over_quota"].values())
+    reported = max((v for s in observed["kueue_borrowed"].values() for _, v in s), default=0)
+    worst = max(((d, team) for team, e in entitlements.items()
+                 for d in disagreements(observed["usage"].get(team, []), observed["kueue_borrowed"].get(team, []), e)),
+                key=lambda x: x[0][1], default=None)
+    detail = "expect=%s peak_over_quota_cpu=%d kueue_reported_cpu=%d" % (expect["borrowing"], seen, reported)
+    if worst:
+        (start, seconds, over, kueue), team = worst
+        detail += " longest_disagreement_s=%.2f limit=%.1f team=%s at_s=%.1f records=%d kueue=%d" % (
+            seconds, MAX_STATUS_LAG_S, team, start, over, kueue)
+    borrowed = seen > 0 and reported > 0 if expect["borrowing"] == "some" else seen <= 0 and reported == 0
+    agree = worst is None or worst[0][1] <= MAX_STATUS_LAG_S
+    return "policy-borrowing", borrowed and agree, detail
 
 
 def peaks(records, entitlements):
@@ -55,12 +102,12 @@ def peaks(records, entitlements):
     return {"over_quota": over, "grid": grid_peak, "blocked_h": blocked_s / 3600}
 
 
-def check_run(records, params, expect, reported_borrowed, spec_unchanged, observed_fully):
+def check_run(records, params, expect, observed, spec_unchanged, observed_fully):
     """[(check name, passed, detail)] for one run.
 
-    reported_borrowed: {team: peak CPU that Kueue's own ClusterQueue status
-    called borrowed}, a second source for what the records say. Teams whose
-    two figures differ are named in the detail as team=records/kueue.
+    observed: timelines by arrival, in real seconds: "usage", the CPU each
+    team held according to its Workloads, and "kueue_borrowed", what Kueue's
+    own ClusterQueue status called borrowed (see run.py).
     """
     scale, entitlements = params["time_scale"], params["entitlement_cpu"]
     out = [("observation-complete", observed_fully, "")]
@@ -81,13 +128,7 @@ def check_run(records, params, expect, reported_borrowed, spec_unchanged, observ
     out.append(("within-capacity", peak["grid"] <= capacity, "peak_cpu=%d capacity=%d" % (peak["grid"], capacity)))
     out.append(("policy-unchanged-during-run", spec_unchanged, ""))
 
-    seen = max(peak["over_quota"].values())
-    differ = sorted(t for t in entitlements if peak["over_quota"][t] != reported_borrowed.get(t, 0))
-    detail = "expect=%s peak_over_quota_cpu=%d kueue_reported_cpu=%d" % (
-        expect["borrowing"], seen, max(reported_borrowed.values(), default=0))
-    detail += "".join(" %s=%d/%d" % (t, peak["over_quota"][t], reported_borrowed.get(t, 0)) for t in differ)
-    borrowed = seen > 0 if expect["borrowing"] == "some" else seen <= 0
-    out.append(("policy-borrowing", borrowed and not differ, detail))
+    out.append(borrowing_check(records, params, expect, observed))
 
     evictions = sum(1 for r in records for i in r["intervals"] if i[2] == "evicted")
     out.append(("policy-evictions", (evictions > 0) == (expect["evictions"] == "some"),

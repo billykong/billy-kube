@@ -6,6 +6,8 @@ Each run gets a directory in results/m2/ holding:
   run.txt      environment, checks, metrics and the result, as key=value lines
   trace.jsonl  the parameters, seed and jobs that were submitted
   jobs.jsonl   what happened to each job; the metrics can be recomputed from it
+  timeline.json  CPU each team held, from the Workloads, and what Kueue's
+               ClusterQueue status called borrowed, in seconds by arrival
 A run whose checks fail is kept, marked fail, and left out by compare.py.
 
 Deletes all Jobs in the team namespaces. Use harness/run.sh, which points
@@ -126,45 +128,49 @@ class WorkloadWatch(Watch):
     """Keeps every version of every Workload, in order, by Job UID."""
 
     def __init__(self, api):
-        self.history, self.finished = {}, set()
+        self.history, self.finished, self.arrivals = {}, set(), []
         super().__init__(api, KUEUE + "/workloads")
         if self.history:
             self.stop()
             raise RuntimeError("%d Workloads exist before the run" % len(self.history))
 
     def see(self, workload):
-        uid = workload["metadata"].get("labels", {}).get("kueue.x-k8s.io/job-uid")
+        meta, status = workload["metadata"], workload.get("status", {})
+        uid = meta.get("labels", {}).get("kueue.x-k8s.io/job-uid")
         # Only what observe.py reads; the rest is bulk.
         version = {
+            "at": time.time(), "uid": uid, "team": meta["namespace"],
+            "pods": sum(p["count"] for p in workload.get("spec", {}).get("podSets", [])),
             "metadata": {"managedFields": [{"manager": m["manager"], "time": m["time"]}
-                                           for m in workload["metadata"].get("managedFields", [])
+                                           for m in meta.get("managedFields", [])
                                            if m["manager"] == observe.RECLAIM_MANAGER]},
-            "status": {k: workload.get("status", {}).get(k) or [] for k in ("conditions", "reclaimablePods")},
+            "status": {k: status.get(k) or [] for k in ("conditions", "reclaimablePods")},
         }
         self.history.setdefault(uid, []).append(version)
+        self.arrivals.append(version)
         if observe.conditions(version).get("Finished", {}).get("status") == "True":
             self.finished.add(uid)
 
 
 class BorrowedWatch(Watch):
-    """Peak CPU that each team's ClusterQueue status reports as borrowed.
-
-    A watch, not a poll: Kueue may hold a peak for less than a second, and a
-    poll that misses it would look like a disagreement with the records.
+    """{team: [(arrival time, CPU)]}: each change in what the team's
+    ClusterQueue status calls borrowed. A watch, not a poll, so that the
+    timeline can be compared moment by moment with the Workloads'.
     """
 
     def __init__(self, api, teams):
-        self.peak = dict.fromkeys(teams, 0)
+        self.series = {t: [] for t in teams}
         super().__init__(api, KUEUE + "/clusterqueues")
 
     def see(self, cq):
-        name = cq["metadata"]["name"]
-        if name not in self.peak:
+        series = self.series.get(cq["metadata"]["name"])
+        if series is None:
             return
-        for flavor in cq.get("status", {}).get("flavorsReservation", []):
-            for res in flavor["resources"]:
-                if res["name"] == "cpu":
-                    self.peak[name] = max(self.peak[name], observe.cpus(res.get("borrowed", "0")))
+        borrowed = sum(observe.cpus(res.get("borrowed", "0"))
+                       for flavor in cq.get("status", {}).get("flavorsReservation", [])
+                       for res in flavor["resources"] if res["name"] == "cpu" and flavor["name"] == "sim-cpu")
+        if not series or series[-1][1] != borrowed:
+            series.append((time.time(), borrowed))
 
 
 def queue_specs(api):
@@ -247,7 +253,13 @@ def replay(api, jobs, params):
     for w in (watch, borrowed):
         w.stop()
         w.join(30)
-    return observe.job_records(jobs, created, watch.history, t0, scale), borrowed.peak, watch.complete and borrowed.complete
+    def since_t0(series):
+        return {team: [(round(t - t0, 3), v) for t, v in steps] for team, steps in series.items()}
+    observed = {
+        "usage": since_t0(observe.usage_timeline(watch.arrivals, tracegen.CPU_PER_NODE)),
+        "kueue_borrowed": since_t0(borrowed.series),
+    }
+    return observe.job_records(jobs, created, watch.history, t0, scale), observed, watch.complete and borrowed.complete
 
 
 def kv_line(record, values):
@@ -270,8 +282,8 @@ def run_one(api, name, config, params, seed, out_root):
     log("%s: %d jobs, about %d min plus draining" % (out.name, len(jobs), params["hours"] * 60 / params["time_scale"]))
     clean(params["entitlement_cpu"])
     specs = configure(api, config, params["entitlement_cpu"])
-    records, borrowed, complete = replay(api, jobs, params)
-    results = checks.check_run(records, params, config["expect"], borrowed, queue_specs(api) == specs, complete)
+    records, observed, complete = replay(api, jobs, params)
+    results = checks.check_run(records, params, config["expect"], observed, queue_specs(api) == specs, complete)
     passed = all(ok for _, ok, _ in results)
 
     load = tracegen.offered_load(params, jobs)
@@ -287,6 +299,7 @@ def run_one(api, name, config, params, seed, out_root):
     header = {"params": params, "seed": seed, "digest": tracegen.digest(jobs), "config": config}
     (out / "trace.jsonl").write_text("\n".join(map(json.dumps, [header] + jobs)) + "\n")
     (out / "jobs.jsonl").write_text("\n".join(json.dumps(r) for r in records) + "\n")
+    (out / "timeline.json").write_text(json.dumps(observed) + "\n")
     print("\n".join(lines[1:]), flush=True)
     return passed
 
@@ -295,6 +308,10 @@ def recompute(run_dir):
     header = json.loads((run_dir / "trace.jsonl").read_text().splitlines()[0])
     records = [json.loads(line) for line in (run_dir / "jobs.jsonl").read_text().splitlines()]
     print("\n".join(metric_lines(records, header["params"], header["config"])))
+    if (run_dir / "timeline.json").exists():
+        observed = json.loads((run_dir / "timeline.json").read_text())
+        name, ok, detail = checks.borrowing_check(records, header["params"], header["config"]["expect"], observed)
+        print("check name=%s result=%s %s" % (name, "pass" if ok else "fail", detail))
 
 
 def main():
