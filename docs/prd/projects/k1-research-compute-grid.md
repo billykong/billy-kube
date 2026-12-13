@@ -26,6 +26,7 @@ Each question gives the decision it informs, the configurations compared, the me
 - **Swept:** run time of the borrower's jobs (minutes to hours).
 - **Prediction:** borrowing raises utilisation by 15-30% on a bursty trace. Without reclaim, the lender's p99 wait grows to roughly the borrower's job length. With reclaim it stays close to the strict-quota baseline, and the cost moves to thrown-away borrowed work.
 - **Would surprise us:** the lender's p99 wait rising noticeably *even with* reclaim; or a small utilisation gain because the teams' idle periods rarely overlap with others' bursts. Either would argue for strict quotas plus a shared backfill pool instead of borrowing.
+- **So far (2026-12-13):** strict against borrowing without reclaim, one trace shape, three seeds. Utilisation rose 9-14%, below the prediction. The lenders' p99 wait didn't grow, so that prediction was wrong for this trace. The grid was seldom full, so the sweep needs a trace with busier lenders as well as longer borrower jobs. Details in the project README.
 
 ### Q2. What does urgent work cost, and who should pay for it?
 
@@ -82,10 +83,10 @@ Built before any new policy, so the first comparison (strict quotas against borr
 
 | ID | Requirement | Priority | Status |
 | --- | --- | --- | --- |
-| K1-30 | A load generator submits jobs per team from a seeded trace (arrival rate, size and run-time distributions per team, a loud team, an urgent stream). The trace parameters and seed are saved with the results. | Must | Planned |
-| K1-31 | Per run, derived by script from the API objects' timestamps (not from dashboards): queue wait p50/p99/max per team and priority, utilisation over time, each team's share against entitlement over time and Jain's index, CPU-hours thrown away by preemption, CPU-hours of reserved capacity left idle, jobs completed. | Must | Planned |
-| K1-34 | A run fails if the policy it claims to test didn't apply: no workload borrowed in a borrowing run, no eviction in a preemption run, shares unchanged when fair sharing is on (LAB-15). | Must | Planned |
-| K1-36 | The metric scripts are tested on a hand-made set of workloads whose answers are known (for example one job waiting exactly 60 s), so a wrong metric fails a test, not a conclusion. | Must | Planned |
+| K1-30 | A load generator submits jobs per team from a seeded trace (arrival rate, size and run-time distributions per team, a loud team, an urgent stream). The trace parameters and seed are saved with the results. | Must | **Partial**: `harness/tracegen.py`, `traces/q1.json`; trace, parameters and seed saved in each run. The loud team and urgent stream can be described but have no trace yet (Q2, Q3) |
+| K1-31 | Per run, derived by script from the API objects' timestamps (not from dashboards): queue wait p50/p99/max per team and priority, utilisation over time, each team's share against entitlement over time and Jain's index, CPU-hours thrown away by preemption, CPU-hours of reserved capacity left idle, jobs completed. | Must | **Done**: `harness/observe.py`, `metrics.py`; `make k1-run`, output in `results/m2/`. Jain's index is per one-hour window |
+| K1-34 | A run fails if the policy it claims to test didn't apply: no workload borrowed in a borrowing run, no eviction in a preemption run, shares unchanged when fair sharing is on (LAB-15). | Must | **Partial**: `harness/checks.py` covers borrowing, strict quotas and evictions; runs that fail are left out by `make k1-compare`. The fair-sharing check comes with K1-20 |
+| K1-36 | The metric scripts are tested on a hand-made set of workloads whose answers are known (for example one job waiting exactly 60 s), so a wrong metric fails a test, not a conclusion. | Must | **Done**: `harness/harness_test.py`, run by `make test` |
 
 ### M3. Configurations under test
 
@@ -106,10 +107,10 @@ Each configuration is added when a question needs it, not as a feature in its ow
 
 | ID | Requirement | Priority | Status |
 | --- | --- | --- | --- |
-| K1-32 | Each question's configurations run against the same trace, one change at a time (NFR-13). | Must | Planned |
-| K1-33 | Each configuration runs 3 or more times with different seeds; results are medians with spread (NFR-11). | Must | Planned |
+| K1-32 | Each question's configurations run against the same trace, one change at a time (NFR-13). | Must | **Partial**: strict and borrowing for Q1 (`results/m2/`) |
+| K1-33 | Each configuration runs 3 or more times with different seeds; results are medians with spread (NFR-11). | Must | **Partial**: 3 seeds each for strict and borrowing |
 | K1-35 | Each question's swept parameter is run at 3 or more values, so the write-up can say where the answer flips, if it does. | Must | Planned |
-| K1-38 | Each question's result is written next to its prediction, saying whether the prediction held. | Must | Planned |
+| K1-38 | Each question's result is written next to its prediction, saying whether the prediction held. | Must | **Partial**: Q1's first comparison, in the project README |
 
 ### M5. Real workload
 

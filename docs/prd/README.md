@@ -30,7 +30,7 @@ Functional requirements are in [02-lab-architecture.md](02-lab-architecture.md) 
 | P02 SR-IOV + Multus | Not started; waits on the NIC check |
 | P03 Cilium vs default CNI | Not started |
 | P04 Boundary design doc | Not started; needs evidence from P01 and P03 |
-| K1 Research compute grid | Milestone 1 (grid and queues) done 2026-11-24: `make k1-verify` 17/17. Next: milestone 2, measurement harness (PRD revised 2026-12-11 around three decision questions) |
+| K1 Research compute grid | Milestone 1 (grid and queues) done 2026-11-24. Milestone 2 (measurement harness) built 2026-12-13, with a first Q1 comparison (strict quotas against borrowing). Next: milestone 3, starting with reclaim by preemption |
 
 ## Conventions
 
