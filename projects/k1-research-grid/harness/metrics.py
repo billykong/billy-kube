@@ -16,6 +16,22 @@ def cpu(record):
     return record["nodes"] * CPU_PER_NODE
 
 
+def quota_changes(record):
+    """[(time, change in CPU held)]. Quota goes back pod by pod as pods complete,
+    so a job can hold less than its full size before it finishes."""
+    out, back = [], 0
+    for a, b, _ in record["intervals"]:
+        held = record["nodes"] - back
+        out.append((a, held * CPU_PER_NODE))
+        for t, total in record.get("released", []):
+            if t >= a and (b is None or t < b) and total > back:
+                out.append((t, (back - total) * CPU_PER_NODE))
+                held, back = held - (total - back), total
+        if b is not None:
+            out.append((b, -held * CPU_PER_NODE))
+    return out
+
+
 def percentile(values, p):
     """Nearest rank: the smallest value with at least p% of values at or below it."""
     ordered = sorted(values)
@@ -45,19 +61,21 @@ def finished(record):
 def timeline(records, start, end):
     """[(hours, {team: used CPU}, {team: demanded CPU})] for each stretch with no change.
 
-    Demand is the CPU of jobs submitted and not yet finished, running or not.
+    Demand is the CPU of pods submitted and not yet completed, running or not.
     """
     changes = defaultdict(list)
     for r in records:
         if r["submitted"] is None:
             continue
         changes[r["submitted"]].append((1, r["team"], cpu(r)))
-        for a, b, outcome in r["intervals"]:
-            changes[a].append((0, r["team"], cpu(r)))
-            if b is not None:
-                changes[b].append((0, r["team"], -cpu(r)))
-                if outcome == "finished":
-                    changes[b].append((1, r["team"], -cpu(r)))
+        for t, delta in quota_changes(r):
+            changes[t].append((0, r["team"], delta))
+        left = r["nodes"]
+        for t, total in r.get("released", []):
+            changes[t].append((1, r["team"], (r["nodes"] - total - left) * CPU_PER_NODE))
+            left = r["nodes"] - total
+        if finished(r):
+            changes[r["intervals"][-1][1]].append((1, r["team"], -left * CPU_PER_NODE))
     used, demand = defaultdict(int), defaultdict(int)
     stretches, at = [], start
     for t in sorted(changes) + [end]:

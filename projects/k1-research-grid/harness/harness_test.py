@@ -89,6 +89,34 @@ class UsageTest(unittest.TestCase):
         self.assertAlmostEqual(metrics.reserved_idle_cpu_h(records, 0, 4 * H, "urgent", 64), 160)
 
 
+class EarlyReleaseTest(unittest.TestCase):
+    """Kueue gives quota back pod by pod, before the job is Finished."""
+    # 10 nodes for 0-4 h: 4 given back at 2 h, 3 more at 3 h, the last 3 at 4 h.
+    early = dict(job("x", "a", 10, 0, (0, 4)), released=[[2 * H, 4], [3 * H, 7]])
+
+    def test_quota_goes_back_in_steps(self):
+        self.assertEqual(metrics.quota_changes(self.early),
+                         [(0, 320), (2 * H, -128), (3 * H, -96), (4 * H, -96)])
+
+    def test_usage_and_demand_both_shrink(self):
+        # 2 h x 320 + 1 h x 192 + 1 h x 96 = 928 of 640 x 4. Holding it all to the end gives 0.5.
+        s = metrics.timeline([self.early], 0, 4 * H)
+        self.assertAlmostEqual(metrics.utilisation(s, 640), 928 / 2560)
+        self.assertEqual([d["a"] for _, _, d in s], [320, 192, 96])
+        self.assertAlmostEqual(metrics.entitlement_met(s, "a", 320), 1)  # nothing is owed to completed pods
+
+    def test_the_next_job_may_use_returned_quota(self):
+        # y takes the 4 returned nodes at 2 h: a holds exactly its quota, not 128 over.
+        y = job("y", "a", 4, 0, (2, 5))
+        self.assertEqual(checks.peaks([self.early, y], ENT)["over_quota"]["a"], 0)
+        # ...and one node more than was returned is still caught.
+        self.assertEqual(checks.peaks([self.early, dict(y, nodes=5)], ENT)["over_quota"]["a"], 32)
+
+    def test_a_job_admitted_again_holds_only_what_is_left(self):
+        r = dict(job("x", "a", 10, 0, (0, 2, "evicted"), (3, 4)), released=[[1 * H, 4]])
+        self.assertEqual(metrics.quota_changes(r), [(0, 320), (1 * H, -128), (2 * H, -192), (3 * H, 192), (4 * H, -192)])
+
+
 class FairnessTest(unittest.TestCase):
     def test_quiet_team_is_not_treated_unfairly(self):
         # b wants 1 node and gets it at once; a holds 19. Nobody is owed more.
@@ -148,6 +176,19 @@ class ObserveTest(unittest.TestCase):
         got = [[a - self.T0, b - self.T0, o] for a, b, o in observe.run_intervals(versions)]
         self.assertEqual(got, [[5, 20, "evicted"], [30, 50, "finished"]])
         self.assertEqual(len(observe.run_intervals(versions[-1:])), 1)  # why the watch is needed
+
+    def test_early_releases_use_the_api_servers_write_time(self):
+        def version(count, at):
+            w = workload(Admitted=("True", "10:00:05"))
+            w["status"]["reclaimablePods"] = [{"name": "main", "count": count}] if count else []
+            w["metadata"] = {"managedFields": [
+                {"manager": "kueue-admission", "time": "2026-01-01T10:00:59Z"},
+                {"manager": "kueue-reclaimable-pods", "time": "2026-01-01T%sZ" % at}]}
+            return w
+        versions = [version(0, "10:00:05"), version(3, "10:00:15"), version(3, "10:00:15"), version(7, "10:00:16")]
+        trace = [{"id": "j", "t": 0, "team": "a", "tier": "research", "nodes": 8, "runtime_s": 600}]
+        r = observe.job_records(trace, {"j": ("u", "2026-01-01T10:00:00Z")}, {"u": versions}, self.T0, 60)[0]
+        self.assertEqual(r["released"], [[900, 3], [960, 7]])
 
     def test_cpu_quantities(self):
         self.assertEqual([observe.cpus(q) for q in (2400, "1600", "2k", "1.6k", "500m", "0")], [2400, 1600, 2000, 1600, 0.5, 0])

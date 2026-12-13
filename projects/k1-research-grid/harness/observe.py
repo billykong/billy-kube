@@ -9,6 +9,11 @@ timestamps (whole seconds), never the time the watch delivered them.
 from datetime import datetime
 
 
+# The field manager Kueue writes reclaimablePods with. The field has no
+# timestamp of its own; the API server records when this manager last wrote.
+RECLAIM_MANAGER = "kueue-reclaimable-pods"
+
+
 def epoch(timestamp):
     return datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp()
 
@@ -49,6 +54,21 @@ def run_intervals(versions):
     return intervals
 
 
+def releases(versions):
+    """[(time, pods)]: the running total of pods whose quota Kueue gave back early.
+
+    Kueue frees a pod's quota when that pod completes, and may hand it to the
+    next job seconds before the last pod completes and the job is Finished.
+    """
+    out = []
+    for workload in versions:
+        pods = sum(p["count"] for p in workload.get("status", {}).get("reclaimablePods") or [])
+        if pods and (not out or pods != out[-1][1]):
+            out.append((next(epoch(m["time"]) for m in workload["metadata"]["managedFields"]
+                             if m["manager"] == RECLAIM_MANAGER), pods))
+    return out
+
+
 def job_records(trace_jobs, created, history, t0, scale):
     """One record per trace job, with times in trace seconds from the run's start.
 
@@ -64,5 +84,6 @@ def job_records(trace_jobs, created, history, t0, scale):
             job,
             submitted=trace_time(epoch(timestamp)) if timestamp else None,
             intervals=[[trace_time(a), trace_time(b), outcome] for a, b, outcome in run_intervals(history.get(uid, []))],
+            released=[[trace_time(t), pods] for t, pods in releases(history.get(uid, []))],
         ))
     return records

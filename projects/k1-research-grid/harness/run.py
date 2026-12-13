@@ -111,8 +111,13 @@ class WorkloadWatch(threading.Thread):
                     break
                 workload = event["object"]
                 uid = workload["metadata"].get("labels", {}).get("kueue.x-k8s.io/job-uid")
-                # Conditions are all observe.py reads; the rest is bulk.
-                version = {"status": {"conditions": workload.get("status", {}).get("conditions", [])}}
+                # Only what observe.py reads; the rest is bulk.
+                version = {
+                    "metadata": {"managedFields": [{"manager": m["manager"], "time": m["time"]}
+                                                   for m in workload["metadata"].get("managedFields", [])
+                                                   if m["manager"] == observe.RECLAIM_MANAGER]},
+                    "status": {k: workload.get("status", {}).get(k) or [] for k in ("conditions", "reclaimablePods")},
+                }
                 self.history.setdefault(uid, []).append(version)
                 if observe.conditions(version).get("Finished", {}).get("status") == "True":
                     self.finished.add(uid)

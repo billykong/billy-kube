@@ -11,7 +11,7 @@ configuration file says what to expect (see configs/*.json):
               pass while testing nothing.
 """
 
-from metrics import cpu, finished, percentile
+from metrics import cpu, finished, percentile, quota_changes
 
 # Real seconds. API timestamps are whole seconds, so 1 s of each is rounding.
 MAX_SUBMIT_LAG_S = 2
@@ -25,12 +25,11 @@ def peaks(records, entitlements):
     events = []
     for r in records:
         # At one timestamp: releases first, then admissions, then new arrivals.
-        for a, b, outcome in r["intervals"]:
-            events.append((a, 1, r["team"], cpu(r), r))
-            if b is not None:
-                events.append((b, 0, r["team"], -cpu(r), r))
-                if outcome == "evicted":
-                    events.append((b, 2, r["team"], 0, r))
+        for t, delta in quota_changes(r):
+            events.append((t, 1 if delta > 0 else 0, r["team"], delta, r))
+        for _, b, outcome in r["intervals"]:
+            if outcome == "evicted":
+                events.append((b, 2, r["team"], 0, r))
         if r["submitted"] is not None:
             events.append((r["submitted"], 2, r["team"], 0, r))
     events.sort(key=lambda e: e[:2])
