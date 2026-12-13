@@ -5,9 +5,9 @@ kept up), and the policy the run is named after showed up in what happened. A
 configuration file says what to expect (see configs/*.json):
 
   borrowing   "some": a team held more than its quota; "none": no team did.
-              Either way, Kueue's own ClusterQueue status must agree with
-              the Workloads moment by moment, apart from short lags, or the
-              records are missing something (or Kueue is).
+              Either way, each team's CPU in Kueue's own ClusterQueue status
+              must match the Workloads, give or take MAX_STATUS_LAG_S, or
+              the records are missing something (or Kueue is).
   evictions   "some" or "none".
   quota_binds true: a job waited while the rest of the grid had room for it.
               Without this, a strict-quota run where nobody hit a quota would
@@ -19,53 +19,56 @@ from metrics import cpu, finished, percentile, quota_changes
 # Real seconds. API timestamps are whole seconds, so 1 s of each is rounding.
 MAX_SUBMIT_LAG_S = 2
 MAX_OVERHEAD_P99_S = 4
-# Real seconds that Kueue's ClusterQueue status may differ from the
-# Workloads at a stretch. It is updated after the Workloads, and may skip a
-# level that lasts less than this.
-MAX_STATUS_LAG_S = 1.0
+# Real seconds by which a figure in Kueue's ClusterQueue status may trail
+# the Workloads. Kueue writes that status a little after the Workloads change,
+# and a write can land after a newer one, so a stale figure can stay up until
+# the next change. Every figure it shows must still be one the Workloads held
+# within this many seconds. Set to twice the worst seen in three borrowing
+# runs (1.02 s over 570 figures, 2026-12-13), before the runs that test it.
+MAX_STATUS_LAG_S = 2.0
+# A wall-clock step this big would make API timestamps (whole seconds) wrong
+# by more than their rounding. WSL2 steps its clock back now and then.
+MAX_CLOCK_STEP_S = 1.0
 
 
-def disagreements(usage, borrowed, entitlement):
-    """[(start, seconds, records' CPU over quota, Kueue's)] for each stretch
-    where Kueue's borrowed figure differs from what the Workloads held over
-    the team's quota. Both are [(time, value)] steps; the values are those at
-    the start of the stretch. A stretch still open at the end never ends.
-    """
-    # By time only: each series keeps its own order within one moment.
-    steps = sorted([(t, 0, v) for t, v in usage] + [(t, 1, v) for t, v in borrowed], key=lambda s: s[:2])
-    now, out, start = [0, 0], [], None
-    for i, (t, source, v) in enumerate(steps):
-        now[source] = v
-        if i + 1 < len(steps) and steps[i + 1][0] == t:
-            continue  # take every change at one moment together
-        over = max(0, now[0] - entitlement)
-        if over != now[1] and start is None:
-            start = (t, over, now[1])
-        elif over == now[1] and start is not None:
-            out.append((start[0], t - start[0], start[1], start[2]))
-            start = None
-    if start is not None:
-        out.append((start[0], float("inf"), start[1], start[2]))
+def held_within(usage, t, value):
+    """Seconds from t to the nearest moment `usage` ([(time, CPU)] steps,
+    0 before the first) held exactly `value`; infinity if it never did."""
+    steps = [(float("-inf"), 0)] + list(usage)
+    best = float("inf")
+    for i, (a, v) in enumerate(steps):
+        b = steps[i + 1][0] if i + 1 < len(steps) else float("inf")
+        if v == value and b > a:
+            best = min(best, 0 if a <= t < b else (a - t if t < a else t - b))
+    return best
+
+
+def unheld(usage, kueue):
+    """[(seconds, time, Kueue's figure)] for each figure Kueue showed for one
+    team, worst first, with how far it is from a moment the Workloads held it.
+    If the two end on different figures, that counts as never held."""
+    out = sorted(((held_within(usage, t, v), t, v) for t, v in kueue), reverse=True)
+    if (usage[-1][1] if usage else 0) != (kueue[-1][1] if kueue else 0):
+        out.insert(0, (float("inf"), kueue[-1][0] if kueue else 0, kueue[-1][1] if kueue else 0))
     return out
 
 
 def borrowing_check(records, params, expect, observed):
-    """policy-borrowing: borrowing happened as expected, and Kueue's figure
-    agreed with the Workloads apart from lags up to MAX_STATUS_LAG_S."""
+    """policy-borrowing: borrowing happened as expected, and every figure in
+    Kueue's own status was one the Workloads held within MAX_STATUS_LAG_S."""
     entitlements = params["entitlement_cpu"]
     seen = max(peaks(records, entitlements)["over_quota"].values())
     reported = max((v for s in observed["kueue_borrowed"].values() for _, v in s), default=0)
-    worst = max(((d, team) for team, e in entitlements.items()
-                 for d in disagreements(observed["usage"].get(team, []), observed["kueue_borrowed"].get(team, []), e)),
-                key=lambda x: x[0][1], default=None)
+    worst = max(((u, team) for team in entitlements
+                 for u in unheld(observed["usage"].get(team, []), observed["kueue_usage"].get(team, []))[:1]),
+                key=lambda x: x[0][0], default=None)
     detail = "expect=%s peak_over_quota_cpu=%d kueue_reported_cpu=%d" % (expect["borrowing"], seen, reported)
     if worst:
-        (start, seconds, over, kueue), team = worst
-        detail += " longest_disagreement_s=%.2f limit=%.1f team=%s at_s=%.1f records=%d kueue=%d" % (
-            seconds, MAX_STATUS_LAG_S, team, start, over, kueue)
+        (seconds, at, value), team = worst
+        detail += " kueue_figure_off_by_s=%.2f limit=%.1f team=%s at_s=%.1f cpu=%d" % (
+            seconds, MAX_STATUS_LAG_S, team, at, value)
     borrowed = seen > 0 and reported > 0 if expect["borrowing"] == "some" else seen <= 0 and reported == 0
-    agree = worst is None or worst[0][1] <= MAX_STATUS_LAG_S
-    return "policy-borrowing", borrowed and agree, detail
+    return "policy-borrowing", borrowed and (worst is None or worst[0][0] <= MAX_STATUS_LAG_S), detail
 
 
 def peaks(records, entitlements):
@@ -105,18 +108,24 @@ def peaks(records, entitlements):
 def check_run(records, params, expect, observed, spec_unchanged, observed_fully):
     """[(check name, passed, detail)] for one run.
 
-    observed: timelines by arrival, in real seconds: "usage", the CPU each
-    team held according to its Workloads, and "kueue_borrowed", what Kueue's
-    own ClusterQueue status called borrowed (see run.py).
+    records carry late_s, how late the job was submitted (local clock).
+    observed: per team, [(arrival time, CPU)] in real seconds on a clock that
+    doesn't step: "usage" from the Workloads, "kueue_usage" and
+    "kueue_borrowed" from the ClusterQueue status. "clock_steps": sizes of
+    the wall-clock steps seen during the run (see run.py).
     """
     scale, entitlements = params["time_scale"], params["entitlement_cpu"]
     out = [("observation-complete", observed_fully, "")]
     done = sum(1 for r in records if r["submitted"] is not None and finished(r))
     out.append(("all-jobs-finished", done == len(records) > 0, "finished=%d/%d" % (done, len(records))))
 
-    lags = [(r["submitted"] - r["t"]) / scale for r in records if r["submitted"] is not None]
-    lag = max(map(abs, lags), default=float("inf"))
+    # Measured by the harness, not from creationTimestamp: a wall-clock step
+    # can make an API timestamp look early.
+    lag = max((r["late_s"] for r in records if r.get("late_s") is not None), default=float("inf"))
     out.append(("submitted-on-time", lag <= MAX_SUBMIT_LAG_S, "max_lag_s=%.1f limit=%d" % (lag, MAX_SUBMIT_LAG_S)))
+    step = max(map(abs, observed["clock_steps"]), default=0)
+    out.append(("clock-steady", step < MAX_CLOCK_STEP_S, "steps=%d largest_s=%.2f limit=%.1f" % (
+        len(observed["clock_steps"]), step, MAX_CLOCK_STEP_S)))
 
     over = [(r["intervals"][-1][1] - r["intervals"][-1][0] - r["runtime_s"]) / scale for r in records if finished(r)]
     overhead = percentile(over, 99) if over else float("inf")

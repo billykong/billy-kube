@@ -6,8 +6,8 @@ Each run gets a directory in results/m2/ holding:
   run.txt      environment, checks, metrics and the result, as key=value lines
   trace.jsonl  the parameters, seed and jobs that were submitted
   jobs.jsonl   what happened to each job; the metrics can be recomputed from it
-  timeline.json  CPU each team held, from the Workloads, and what Kueue's
-               ClusterQueue status called borrowed, in seconds by arrival
+  timeline.json  CPU each team held by arrival time, from the Workloads and
+               from Kueue's ClusterQueue status, and any wall-clock steps
 A run whose checks fail is kept, marked fail, and left out by compare.py.
 
 Deletes all Jobs in the team namespaces. Use harness/run.sh, which points
@@ -139,7 +139,7 @@ class WorkloadWatch(Watch):
         uid = meta.get("labels", {}).get("kueue.x-k8s.io/job-uid")
         # Only what observe.py reads; the rest is bulk.
         version = {
-            "at": time.time(), "uid": uid, "team": meta["namespace"],
+            "at": time.monotonic(), "uid": uid, "team": meta["namespace"],
             "pods": sum(p["count"] for p in workload.get("spec", {}).get("podSets", [])),
             "metadata": {"managedFields": [{"manager": m["manager"], "time": m["time"]}
                                            for m in meta.get("managedFields", [])
@@ -152,25 +152,46 @@ class WorkloadWatch(Watch):
             self.finished.add(uid)
 
 
-class BorrowedWatch(Watch):
-    """{team: [(arrival time, CPU)]}: each change in what the team's
-    ClusterQueue status calls borrowed. A watch, not a poll, so that the
-    timeline can be compared moment by moment with the Workloads'.
+class QueueWatch(Watch):
+    """Each team's CPU on sim-cpu in its ClusterQueue status, as
+    {team: [(arrival time, CPU)]}: "usage" (all it holds) and "borrowed"
+    (the part over its quota). A watch, not a poll, so nothing is missed.
     """
 
     def __init__(self, api, teams):
-        self.series = {t: [] for t in teams}
+        self.series = {k: {t: [] for t in teams} for k in ("usage", "borrowed")}
         super().__init__(api, KUEUE + "/clusterqueues")
 
     def see(self, cq):
-        series = self.series.get(cq["metadata"]["name"])
-        if series is None:
+        team = cq["metadata"]["name"]
+        if team not in self.series["usage"]:
             return
-        borrowed = sum(observe.cpus(res.get("borrowed", "0"))
-                       for flavor in cq.get("status", {}).get("flavorsReservation", [])
-                       for res in flavor["resources"] if res["name"] == "cpu" and flavor["name"] == "sim-cpu")
-        if not series or series[-1][1] != borrowed:
-            series.append((time.time(), borrowed))
+        cpu = [res for flavor in cq.get("status", {}).get("flavorsReservation", []) if flavor["name"] == "sim-cpu"
+               for res in flavor["resources"] if res["name"] == "cpu"]
+        for kind, field in (("usage", "total"), ("borrowed", "borrowed")):
+            value = sum(observe.cpus(res.get(field, "0")) for res in cpu)
+            series = self.series[kind][team]
+            if not series or series[-1][1] != value:
+                series.append((time.monotonic(), value))
+
+
+class ClockWatch(threading.Thread):
+    """Sizes of the wall-clock steps during a run, in seconds (WSL2 steps its
+    clock to keep it in line with Windows). Measured against a clock that
+    doesn't step."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.steps, self.done = [], threading.Event()
+        self.start()
+
+    def run(self):
+        last = time.time() - time.monotonic()
+        while not self.done.wait(0.1):
+            offset = time.time() - time.monotonic()
+            if abs(offset - last) > 0.05:
+                self.steps.append(round(offset - last, 3))
+            last = offset
 
 
 def queue_specs(api):
@@ -227,39 +248,48 @@ def job_manifest(job, scale):
 def replay(api, jobs, params):
     """Submit the jobs on schedule, wait for them, return what was observed."""
     teams, scale = params["entitlement_cpu"], params["time_scale"]
-    watch, borrowed = WorkloadWatch(api), BorrowedWatch(api, teams)
-    created, errors = {}, []
+    watch, queues, clock = WorkloadWatch(api), QueueWatch(api, teams), ClockWatch()
+    created, late, errors = {}, {}, []
 
     def submit(job):
         try:
             got = api.call("POST", "/apis/batch/v1/namespaces/%s/jobs" % job["team"], job_manifest(job, scale))
+            late[job["id"]] = round(time.monotonic() - (m0 + job["t"] / scale), 3)
             created[job["id"]] = (got["metadata"]["uid"], got["metadata"]["creationTimestamp"])
         except Exception as e:  # reported below; the job then counts as missing
             errors.append("%s: %s" % (job["id"], e))
 
     t0 = int(time.time()) + 3  # a whole second, like the API's timestamps
+    m0 = time.monotonic() + (t0 - time.time())  # the same moment on a clock that doesn't step
     with ThreadPoolExecutor(16) as pool:
         # On schedule whatever the grid is doing: waiting for it to catch up
         # would hide the very queueing this measures.
         for job in jobs:
-            time.sleep(max(0, t0 + job["t"] / scale - time.time()))
+            time.sleep(max(0, m0 + job["t"] / scale - time.monotonic()))
             pool.submit(submit, job)
     for e in errors[:5]:
         log("submit failed: %s" % e)
-    deadline = t0 + 4 * params["hours"] * 3600 / scale
-    while len(watch.finished) < len(created) and watch.is_alive() and time.time() < deadline:
+    deadline = m0 + 4 * params["hours"] * 3600 / scale
+    while len(watch.finished) < len(created) and watch.is_alive() and time.monotonic() < deadline:
         time.sleep(1)
     time.sleep(3)  # the last status updates
-    for w in (watch, borrowed):
+    for w in (watch, queues):
         w.stop()
         w.join(30)
-    def since_t0(series):
-        return {team: [(round(t - t0, 3), v) for t, v in steps] for team, steps in series.items()}
+    clock.done.set()
+
+    def since_m0(series):
+        return {team: [(round(t - m0, 3), v) for t, v in steps] for team, steps in series.items()}
     observed = {
-        "usage": since_t0(observe.usage_timeline(watch.arrivals, tracegen.CPU_PER_NODE)),
-        "kueue_borrowed": since_t0(borrowed.series),
+        "usage": since_m0(observe.usage_timeline(watch.arrivals, tracegen.CPU_PER_NODE)),
+        "kueue_usage": since_m0(queues.series["usage"]),
+        "kueue_borrowed": since_m0(queues.series["borrowed"]),
+        "clock_steps": clock.steps,
     }
-    return observe.job_records(jobs, created, watch.history, t0, scale), observed, watch.complete and borrowed.complete
+    records = observe.job_records(jobs, created, watch.history, t0, scale)
+    for r in records:
+        r["late_s"] = late.get(r["id"])
+    return records, observed, watch.complete and queues.complete
 
 
 def kv_line(record, values):
