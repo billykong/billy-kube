@@ -116,7 +116,12 @@ make k1-down
 | `gpu-job-on-gpu-flavor` | A GPU job is assigned `sim-gpu` and lands on GPU nodes |
 | `real-job-on-real-flavor` | A busybox job runs on the kind worker through the `futures` queue |
 
-All 17 passed on three consecutive runs against a cluster rebuilt from scratch on WSL2 on 2026-11-24 (`results/verify-*.txt`, each starting with its environment record). Known issue: on 2026-12-11, `borrow-idle-quota` failed on three runs in a row. The harness doesn't rely on these checks.
+All 17 passed on three consecutive runs against a cluster rebuilt from scratch on WSL2 on 2026-11-24 (`results/verify-*.txt`, each starting with its environment record), and on four runs on 2026-12-13 after two fixes:
+
+- **`borrow-idle-quota` failed intermittently.** It read the ClusterQueue's `borrowed` figure as soon as the job was admitted, but Kueue writes that status a little later. It now waits up to 15 s for the figure.
+- **The policy checks passed with the binding set to `Warn`.** They only looked for the policy's name in kubectl's output, and a warning names it too. They now also need the request to be refused. With the binding on `Warn`, both fail as they should (`results/verify-under-warn-*.txt`).
+
+To try the `Warn` case yourself, patch the binding to `Warn`, then put it back with `kubectl patch ... -p '{"spec":{"validationActions":["Deny"]}}'`. Re-applying the manifest with server-side apply won't work: `kubectl patch` now owns the list, so the two get merged into `["Warn","Deny"]`, which the API rejects.
 
 ## Findings so far
 
