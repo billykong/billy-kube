@@ -351,6 +351,52 @@ class CheckTest(unittest.TestCase):
         records = [job("y", "a", 5, 0, (0, 1, "evicted"), (2, 3)), job("x", "a", 10, 1, (1, 2))]
         self.assertEqual(self.failed(records, dict(self.STRICT, evictions="some")), [])
 
+    RECLAIM = {"borrowing": "some", "evictions": "any", "eviction_reason": "InCohortReclamation", "reclaim": True}
+
+    def reclaim_run(self, start_s=60, evict=True):
+        """a borrows the whole grid; at 0.5 h b submits a job that fits its own
+        quota. With reclaim, a's second job is evicted and b's starts start_s
+        (trace seconds) later; without, b's waits for a's job to finish. b's
+        second job would take b over its quota, so it may wait."""
+        z = 0.5 + start_s / H
+        y = [job("y", "a", 10, 0, (0, 0.5, "evicted"), (1, 1.5))] if evict else [job("y", "a", 10, 0, (0, 1))]
+        if not evict:
+            z = 1
+        for r in y:
+            r["evicted_by"] = ["InCohortReclamation"] if evict else []
+        return [job("x", "a", 10, 0, (0, 1))] + y + [
+            job("z", "b", 10, 0.5, (z, z + 1)), job("z2", "b", 10, 0.6, (z + 1, z + 2))]
+
+    def test_reclaim_run_passes(self):
+        self.assertEqual(self.failed(self.reclaim_run(), self.RECLAIM), [])
+        # On a trace where no lender wanted its quota back: no evictions, still sound.
+        self.assertEqual(self.failed(self.borrow_run, self.RECLAIM), [])
+
+    def test_owed_job_must_start_within_the_limit(self):
+        self.assertEqual(self.failed(self.reclaim_run(start_s=4 * 60), self.RECLAIM), [])
+        self.assertEqual(self.failed(self.reclaim_run(start_s=5 * 60), self.RECLAIM), ["policy-reclaim-on-time"])
+
+    def test_reclaim_switched_off_fails(self):
+        self.assertEqual(self.failed(self.reclaim_run(evict=False), self.RECLAIM), ["policy-reclaim-on-time"])
+
+    def test_owed_waits(self):
+        ent = {"a": 320, "b": 320}
+        alone = [job("z", "b", 10, 0.5, (0.6, 1))]
+        self.assertEqual([r["id"] for _, r in checks.owed_waits(alone, ent)], ["z"])
+        # An earlier queued job of b's own takes the room: z may wait behind it.
+        behind = alone + [job("w", "b", 1, 0.4, (0.6, 1))]
+        self.assertEqual([r["id"] for _, r in checks.owed_waits(behind, ent)], ["w"])
+        # b already holds 10 nodes: z would borrow, so it isn't owed.
+        busy = alone + [job("v", "b", 1, 0, (0, 1))]
+        self.assertEqual([r["id"] for _, r in checks.owed_waits(busy, ent)], ["v"])
+        # Two of b's submitted at once that only fit together in b's quota
+        # can't both be owed; Kueue may start either first. Neither counts.
+        pair = [job("p", "b", 6, 0.5, (0.6, 1)), job("q", "b", 6, 0.5, (1, 2))]
+        self.assertEqual(checks.owed_waits(pair, ent), [])
+        # One that never started waits forever.
+        never = [job("z", "b", 10, 0.5)]
+        self.assertEqual(checks.owed_waits(never, ent)[0][0], float("inf"))
+
     def test_evictions_must_have_the_expected_reason(self):
         RECLAIM = dict(self.BORROW, evictions="some", eviction_reason="InCohortReclamation")
         evicted = [dict(job("x", "a", 10, 0, (0, 1, "evicted"), (1, 2)), evicted_by=["InCohortReclamation"]),
@@ -428,9 +474,9 @@ class TraceTest(unittest.TestCase):
             c = json.loads(path.read_text())
             self.assertTrue(c["about"] and isinstance(c["patch"], list), path.name)
             self.assertIn(c["expect"]["borrowing"], ("some", "none"), path.name)
-            self.assertIn(c["expect"]["evictions"], ("some", "none"), path.name)
+            self.assertIn(c["expect"]["evictions"], ("some", "none", "any"), path.name)
             if "eviction_reason" in c["expect"]:
-                self.assertEqual(c["expect"]["evictions"], "some", path.name)
+                self.assertNotEqual(c["expect"]["evictions"], "none", path.name)
 
 
 def run_file(config, seed, util, result="pass", digest=None, dirty=0):

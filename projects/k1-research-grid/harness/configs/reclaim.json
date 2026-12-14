@@ -3,5 +3,5 @@
   "patch": [
     {"op": "replace", "path": "/spec/preemption/reclaimWithinCohort", "value": "Any"}
   ],
-  "expect": {"borrowing": "some", "evictions": "some", "eviction_reason": "InCohortReclamation"}
+  "expect": {"borrowing": "some", "evictions": "any", "eviction_reason": "InCohortReclamation", "reclaim": true}
 }

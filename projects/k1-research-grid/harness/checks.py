@@ -8,9 +8,16 @@ configuration file says what to expect (see configs/*.json):
               Either way, each team's CPU in Kueue's own ClusterQueue status
               must match the Workloads, give or take MAX_STATUS_LAG_S, or
               the records are missing something (or Kueue is).
-  evictions   "some" or "none".
+  evictions   "some", "none" or "any". Reclaim runs say "any": whether a
+              lender ever wants its quota back while it is lent depends on
+              the trace, so a run with no evictions can still be sound.
   eviction_reason  if set, every eviction must have this reason (for
               example InCohortReclamation: a lender taking back its quota).
+  reclaim     true: every job that fitted in its team's own quota when it
+              was submitted started within MAX_RECLAIM_S, evicting
+              borrowers if it had to (PRD K1-11). Without reclaim, such a job
+              waits for borrowed work to finish, so this fails on any trace
+              where a lender wanted its quota back.
   quota_binds true: a job waited while the rest of the grid had room for it.
               Without this, a strict-quota run where nobody hit a quota would
               pass while testing nothing.
@@ -28,6 +35,11 @@ MAX_OVERHEAD_P99_S = 4
 # within this many seconds. Set to twice the worst seen in three borrowing
 # runs (1.02 s over 570 figures, 2026-12-13), before the runs that test it.
 MAX_STATUS_LAG_S = 2.0
+# Real seconds an owed job (see owed_waits) may wait with reclaim on: Kueue
+# evicts the borrower, waits for its pods to go and admits the job. Twice
+# the worst seen in the two clean reclaim runs (2 s over 397 owed jobs,
+# 2026-12-14). With borrowing and no reclaim, the same traces showed 5-12 s.
+MAX_RECLAIM_S = 4
 # A wall-clock step this big would make API timestamps (whole seconds) wrong
 # by more than their rounding. WSL2 steps its clock back now and then.
 MAX_CLOCK_STEP_S = 1.0
@@ -107,6 +119,28 @@ def peaks(records, entitlements):
     return {"over_quota": over, "grid": grid_peak, "blocked_h": blocked_s / 3600}
 
 
+def owed_waits(records, entitlements):
+    """[(wait in trace seconds, record)] for each job that fitted in its
+    team's own quota when it was submitted: the CPU the team held, plus its
+    other jobs submitted by then and not yet started, plus this one, came to
+    no more than the team's quota. Counting the team's queued jobs, even
+    ones submitted at the same moment, leaves out jobs that may rightly wait
+    behind their own team's. A job that never started waits forever."""
+    changes = {team: sorted(c for r in records if r["team"] == team for c in quota_changes(r)) for team in entitlements}
+    started = {r["id"]: r["intervals"][0][0] if r["intervals"] else float("inf") for r in records}
+    out = []
+    for r in records:
+        s, team = r["submitted"], r["team"]
+        if s is None:
+            continue
+        held = sum(delta for t, delta in changes[team] if t <= s)
+        queued = sum(cpu(q) for q in records if q is not r and q["team"] == team
+                     and q["submitted"] is not None and q["submitted"] <= s < started[q["id"]])
+        if held + queued + cpu(r) <= entitlements[team]:
+            out.append((started[r["id"]] - s, r))
+    return out
+
+
 def check_run(records, params, expect, observed, spec_unchanged, observed_fully):
     """[(check name, passed, detail)] for one run.
 
@@ -144,8 +178,15 @@ def check_run(records, params, expect, observed, spec_unchanged, observed_fully)
     evictions = sum(1 for r in records for i in r["intervals"] if i[2] == "evicted")
     reasons = sorted({why for r in records for why in r.get("evicted_by", [])})
     right_reason = "eviction_reason" not in expect or reasons in ([], [expect["eviction_reason"]])
-    out.append(("policy-evictions", (evictions > 0) == (expect["evictions"] == "some") and right_reason,
+    count_ok = expect["evictions"] == "any" or (evictions > 0) == (expect["evictions"] == "some")
+    out.append(("policy-evictions", count_ok and right_reason,
                 "expect=%s evictions=%d reasons=%s" % (expect["evictions"], evictions, ",".join(reasons) or "none")))
+    if expect.get("reclaim"):
+        owed = owed_waits(records, entitlements)
+        late = [w for w, _ in owed if w / scale > MAX_RECLAIM_S]
+        wait, worst = max(owed, key=lambda o: o[0], default=(0, {"id": "none"}))
+        out.append(("policy-reclaim-on-time", not late, "owed_jobs=%d late=%d worst_s=%.1f job=%s limit=%d" % (
+            len(owed), len(late), wait / scale, worst["id"], MAX_RECLAIM_S)))
     if expect.get("quota_binds"):
         out.append(("policy-quota-binds", peak["blocked_h"] > 0, "hours_blocked_with_room=%.2f" % peak["blocked_h"]))
     return out
