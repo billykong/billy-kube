@@ -3,13 +3,20 @@
 # Each team may borrow idle quota up to its borrowingLimit. Flavors are tried
 # in order: CPU-only jobs fit sim-cpu (no GPU quota) first; GPU jobs go to
 # sim-gpu; only pods selecting billy-kube/pool=grid-real fit the real flavor.
-# No preemption yet (M2).
+# No preemption here; harness/configs/reclaim.json turns on reclaim.
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ClusterQueue
 metadata:
   name: equities
 spec:
   cohortName: research
+  # Written out, defaults included, so that re-applying this file puts them
+  # back after an experiment patches them (see harness/configs/).
+  preemption:
+    reclaimWithinCohort: Never
+    withinClusterQueue: Never
+    borrowWithinCohort:
+      policy: Never
   namespaceSelector:
     matchLabels:
       kubernetes.io/metadata.name: equities
@@ -52,6 +59,13 @@ metadata:
   name: futures
 spec:
   cohortName: research
+  # Written out, defaults included, so that re-applying this file puts them
+  # back after an experiment patches them (see harness/configs/).
+  preemption:
+    reclaimWithinCohort: Never
+    withinClusterQueue: Never
+    borrowWithinCohort:
+      policy: Never
   namespaceSelector:
     matchLabels:
       kubernetes.io/metadata.name: futures
@@ -94,6 +108,13 @@ metadata:
   name: options
 spec:
   cohortName: research
+  # Written out, defaults included, so that re-applying this file puts them
+  # back after an experiment patches them (see harness/configs/).
+  preemption:
+    reclaimWithinCohort: Never
+    withinClusterQueue: Never
+    borrowWithinCohort:
+      policy: Never
   namespaceSelector:
     matchLabels:
       kubernetes.io/metadata.name: options

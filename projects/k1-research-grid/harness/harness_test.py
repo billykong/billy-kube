@@ -69,6 +69,16 @@ class UsageTest(unittest.TestCase):
         self.assertAlmostEqual(metrics.share_of_entitlement(s, "a", 320), 1.5)
         self.assertEqual(metrics.share_of_entitlement(s, "b", 320), 0)
 
+    def test_reclaim_waits(self):
+        # b's job is evicted at 2 h; a's job starts 60 s later (in the window)
+        # after waiting 1 h. a's other job starts within the window too, but
+        # after its own team's eviction only: not a reclaim.
+        records = [job("borrower", "b", 5, 0, (0, 2, "evicted"), (3, 4)),
+                   job("lender", "a", 5, 1, (2 + 60 / H, 3)),
+                   job("own", "b", 1, 1.5, (2 + 30 / H, 3)),
+                   job("late", "a", 1, 1, (2 + 200 / H, 3))]
+        self.assertEqual(metrics.reclaim_waits(records, 120), {"a": [1 + 60 / H]})
+
     def test_thrown_away_is_evicted_work_only_in_cpu_hours(self):
         # 2 nodes x 32 CPU x 1.5 h = 96. Forgetting nodes gives 48; adding the
         # finished attempt gives 288. The window clips the first 0.5 h.
@@ -207,6 +217,21 @@ class ObserveTest(unittest.TestCase):
         ]
         self.assertEqual(observe.usage_timeline(arrivals, 32), {"a": [(1.0, 128), (2.0, 192), (8.5, 96), (9.0, 64)]})
 
+    def test_eviction_reasons(self):
+        versions = [
+            workload(Admitted=("True", "10:00:05")),
+            dict(workload(Admitted=("False", "10:00:20"), Evicted=("True", "10:00:20"), Preempted=("True", "10:00:20"))),
+            workload(Admitted=("False", "10:00:20"), Evicted=("True", "10:00:20"), Preempted=("True", "10:00:20")),
+            workload(Admitted=("True", "10:00:30"), Evicted=("False", "10:00:30")),
+            workload(Admitted=("False", "10:00:40"), Evicted=("True", "10:00:40")),
+        ]
+        for v in versions:
+            for c in v["status"]["conditions"]:
+                c["reason"] = {"Preempted": "InCohortReclamation", "Evicted": "Preempted"}.get(c["type"], "x")
+        versions[-1]["status"]["conditions"][1]["reason"] = "PodsReadyTimeout"
+        # One reason per eviction, however many versions repeat it.
+        self.assertEqual(observe.eviction_reasons(versions), ["InCohortReclamation", "PodsReadyTimeout"])
+
     def test_cpu_quantities(self):
         self.assertEqual([observe.cpus(q) for q in (2400, "1600", "2k", "1.6k", "500m", "0")], [2400, 1600, 2000, 1600, 0.5, 0])
 
@@ -326,6 +351,65 @@ class CheckTest(unittest.TestCase):
         records = [job("y", "a", 5, 0, (0, 1, "evicted"), (2, 3)), job("x", "a", 10, 1, (1, 2))]
         self.assertEqual(self.failed(records, dict(self.STRICT, evictions="some")), [])
 
+    RECLAIM = {"borrowing": "some", "evictions": "any", "eviction_reason": "InCohortReclamation", "reclaim": True}
+
+    def reclaim_run(self, start_s=60, evict=True):
+        """a borrows the whole grid; at 0.5 h b submits a job that fits its own
+        quota. With reclaim, a's second job is evicted and b's starts start_s
+        (trace seconds) later; without, b's waits for a's job to finish. b's
+        second job would take b over its quota, so it may wait."""
+        z = 0.5 + start_s / H
+        y = [job("y", "a", 10, 0, (0, 0.5, "evicted"), (1, 1.5))] if evict else [job("y", "a", 10, 0, (0, 1))]
+        if not evict:
+            z = 1
+        for r in y:
+            r["evicted_by"] = ["InCohortReclamation"] if evict else []
+        return [job("x", "a", 10, 0, (0, 1))] + y + [
+            job("z", "b", 10, 0.5, (z, z + 1)), job("z2", "b", 10, 0.6, (z + 1, z + 2))]
+
+    def test_reclaim_run_passes(self):
+        self.assertEqual(self.failed(self.reclaim_run(), self.RECLAIM), [])
+        # On a trace where no lender wanted its quota back: no evictions, still sound.
+        self.assertEqual(self.failed(self.borrow_run, self.RECLAIM), [])
+
+    def test_owed_job_must_start_within_the_limit(self):
+        self.assertEqual(self.failed(self.reclaim_run(start_s=4 * 60), self.RECLAIM), [])
+        self.assertEqual(self.failed(self.reclaim_run(start_s=5 * 60), self.RECLAIM), ["policy-reclaim-on-time"])
+
+    def test_reclaim_switched_off_fails(self):
+        self.assertEqual(self.failed(self.reclaim_run(evict=False), self.RECLAIM), ["policy-reclaim-on-time"])
+
+    def test_owed_waits(self):
+        ent = {"a": 320, "b": 320}
+        alone = [job("z", "b", 10, 0.5, (0.6, 1))]
+        self.assertEqual([r["id"] for _, r in checks.owed_waits(alone, ent)], ["z"])
+        # An earlier queued job of b's own takes the room: z may wait behind it.
+        behind = alone + [job("w", "b", 1, 0.4, (0.6, 1))]
+        self.assertEqual([r["id"] for _, r in checks.owed_waits(behind, ent)], ["w"])
+        # b already holds 10 nodes: z would borrow, so it isn't owed.
+        busy = alone + [job("v", "b", 1, 0, (0, 1))]
+        self.assertEqual([r["id"] for _, r in checks.owed_waits(busy, ent)], ["v"])
+        # Two of b's submitted at once that only fit together in b's quota
+        # can't both be owed; Kueue may start either first. Neither counts.
+        pair = [job("p", "b", 6, 0.5, (0.6, 1)), job("q", "b", 6, 0.5, (1, 2))]
+        self.assertEqual(checks.owed_waits(pair, ent), [])
+        # One that never started waits forever.
+        never = [job("z", "b", 10, 0.5)]
+        self.assertEqual(checks.owed_waits(never, ent)[0][0], float("inf"))
+
+    def test_evictions_must_have_the_expected_reason(self):
+        RECLAIM = dict(self.BORROW, evictions="some", eviction_reason="InCohortReclamation")
+        evicted = [dict(job("x", "a", 10, 0, (0, 1, "evicted"), (1, 2)), evicted_by=["InCohortReclamation"]),
+                   job("y", "a", 5, 0, (0, 1))]
+        self.assertEqual(self.failed(evicted, RECLAIM), [])
+        # Evicted for another reason (for example a priority preemption).
+        other = copy.deepcopy(evicted)
+        other[0]["evicted_by"] = ["InClusterQueue"]
+        self.assertEqual(self.failed(other, RECLAIM), ["policy-evictions"])
+        mixed = copy.deepcopy(evicted)
+        mixed[0]["evicted_by"] = ["InCohortReclamation", "InClusterQueue"]
+        self.assertEqual(self.failed(mixed, RECLAIM), ["policy-evictions"])
+
     def test_evictions(self):
         evicted = [job("x", "a", 10, 0, (0, 1, "evicted"), (1, 2)), job("y", "a", 5, 0, (2, 3))]
         self.assertEqual(self.failed(evicted, self.STRICT), ["policy-evictions"])
@@ -390,7 +474,9 @@ class TraceTest(unittest.TestCase):
             c = json.loads(path.read_text())
             self.assertTrue(c["about"] and isinstance(c["patch"], list), path.name)
             self.assertIn(c["expect"]["borrowing"], ("some", "none"), path.name)
-            self.assertIn(c["expect"]["evictions"], ("some", "none"), path.name)
+            self.assertIn(c["expect"]["evictions"], ("some", "none", "any"), path.name)
+            if "eviction_reason" in c["expect"]:
+                self.assertNotEqual(c["expect"]["evictions"], "none", path.name)
 
 
 def run_file(config, seed, util, result="pass", digest=None, dirty=0):

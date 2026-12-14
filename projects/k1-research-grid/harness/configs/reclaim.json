@@ -1,0 +1,7 @@
+{
+  "about": "Cohort borrowing, and a team may take back what it lent by preempting the borrower (reclaimWithinCohort: Any).",
+  "patch": [
+    {"op": "replace", "path": "/spec/preemption/reclaimWithinCohort", "value": "Any"}
+  ],
+  "expect": {"borrowing": "some", "evictions": "any", "eviction_reason": "InCohortReclamation", "reclaim": true}
+}

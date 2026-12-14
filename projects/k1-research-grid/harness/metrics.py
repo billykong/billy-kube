@@ -12,6 +12,10 @@ from collections import defaultdict
 from tracegen import CPU_PER_NODE
 
 
+# Real seconds after an eviction within which a start counts as a reclaim.
+RECLAIM_WINDOW_S = 2
+
+
 def cpu(record):
     return record["nodes"] * CPU_PER_NODE
 
@@ -135,6 +139,22 @@ def jain_by_window(records, start, end, entitlements, window_h):
     return out
 
 
+def reclaim_waits(records, window_s):
+    """{team: [wait in hours]} for jobs that started within window_s (trace
+    seconds) after another team's job was evicted: the lender's wait when it
+    had to take its quota back. API timestamps are whole seconds, so the
+    window must allow a second or two."""
+    evictions = [(b, r["team"]) for r in records for a, b, outcome in r["intervals"] if outcome == "evicted"]
+    out = {}
+    for r in records:
+        if not r["intervals"]:
+            continue
+        start = r["intervals"][0][0]
+        if any(0 <= start - b <= window_s and team != r["team"] for b, team in evictions):
+            out.setdefault(r["team"], []).append(wait_h(r))
+    return out
+
+
 def thrown_away_cpu_h(records, start, end):
     """CPU-hours run by attempts that were evicted: no checkpoints, so all redone."""
     total = 0.0
@@ -163,6 +183,10 @@ def summarise(records, params, window_h=1.0, reserved=None):
             group = [r for r in counted if r["team"] == team and r["tier"] == tier]
             for name, value in (("queue_wait_h", wait_h), ("delay_h", delay_h)):
                 out.append((name, dict(team=team, tier=tier, **spread([value(r) for r in group]))))
+    reclaims = reclaim_waits(counted, RECLAIM_WINDOW_S * params.get("time_scale", 60))
+    for team in entitlements:
+        if team in reclaims:
+            out.append(("reclaim_wait_h", dict(team=team, **spread(reclaims[team]))))
     for team, entitlement in entitlements.items():
         out.append(("share", {
             "team": team,
@@ -176,6 +200,7 @@ def summarise(records, params, window_h=1.0, reserved=None):
         "jain_p50": percentile(windows, 50) if windows else None,
         "jain_min": min(windows) if windows else None,
         "thrown_away_cpu_h": thrown_away_cpu_h(records, start, end),
+        "evictions": sum(1 for r in records for a, b, o in r["intervals"] if o == "evicted" and start <= b < end),
         "reserved_idle_cpu_h": reserved_idle_cpu_h(records, start, end, **reserved) if reserved else 0.0,
         "jobs_completed": sum(1 for r in records if finished(r) and start <= r["intervals"][-1][1] < end),
     }))
