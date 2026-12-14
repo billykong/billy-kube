@@ -307,7 +307,7 @@ class CheckTest(unittest.TestCase):
         stale = {"a": [(0, 480)]}
         self.assertEqual(self.failed(self.borrow_run, self.BORROW, usage=stale), ["policy-borrowing"])
         result = checks.check_run(self.borrow_run, self.PARAMS, self.BORROW, self.observed(self.borrow_run, usage=short), True, True)
-        self.assertIn("team=a at_s=0.0 cpu=448", dict((n, d) for n, _, d in result)["policy-borrowing"])
+        self.assertIn("queue=a at_s=0.0 cpu=448", dict((n, d) for n, _, d in result)["policy-borrowing"])
 
     def test_held_within(self):
         # 512 held for 0.4 s from 10 s; 0 before the first step.
@@ -397,6 +397,64 @@ class CheckTest(unittest.TestCase):
         never = [job("z", "b", 10, 0.5)]
         self.assertEqual(checks.owed_waits(never, ent)[0][0], float("inf"))
 
+    PREEMPT = {"borrowing": "none", "evictions": "any", "eviction_reason": "InClusterQueue",
+               "priorities": {"urgent": 1000, "research": 100},
+               "urgent_on_time": {"tier": "urgent", "capacity_cpu": {"a": 320}}}
+
+    def urgent_run(self, preempt=True, start_s=60):
+        """a's research job fills a's quota; an urgent job arrives at 0.5 h.
+        With preemption, the research job is evicted and the urgent one
+        starts start_s (trace seconds) later; without, it waits."""
+        if preempt:
+            x = job("x", "a", 10, 0, (0, 0.5, "evicted"), (0.75, 2.25))
+            x["evicted_by"] = ["InClusterQueue"]
+            u = job("u", "a", 2, 0.5, (0.5 + start_s / H, 0.75), tier="urgent")
+        else:
+            x = job("x", "a", 10, 0, (0, 2))
+            u = job("u", "a", 2, 0.5, (2, 2.25), tier="urgent")
+        x["priority"], u["priority"] = 100, 1000
+        return [x, u]
+
+    def test_urgent_run_passes(self):
+        self.assertEqual(self.failed(self.urgent_run(), self.PREEMPT), [])
+        self.assertEqual(self.failed(self.urgent_run(start_s=4 * 60), self.PREEMPT), [])
+
+    def test_urgent_job_must_start_on_time(self):
+        self.assertEqual(self.failed(self.urgent_run(start_s=5 * 60), self.PREEMPT), ["policy-urgent-on-time"])
+        # Preemption switched off: the urgent job waits for the research job.
+        self.assertEqual(self.failed(self.urgent_run(preempt=False), self.PREEMPT), ["policy-urgent-on-time"])
+        # No urgent jobs at all: nothing shows the policy worked.
+        research_only = [r for r in self.urgent_run(preempt=False) if r["tier"] == "research"]
+        self.assertIn("policy-urgent-on-time", self.failed(research_only, self.PREEMPT))
+
+    def test_owed_waits_for_one_tier(self):
+        # Research holds all of a's quota, yet the urgent job is owed: research
+        # doesn't count against the urgent tier.
+        run = self.urgent_run(preempt=False)
+        self.assertEqual([r["id"] for _, r in checks.owed_waits(run, {"a": 320}, "urgent")], ["u"])
+        self.assertEqual([r["id"] for _, r in checks.owed_waits(run, {"a": 64}, "urgent")], ["u"])
+        self.assertEqual(checks.owed_waits(run, {"a": 32}, "urgent"), [])
+        # A team without a promised capacity has no owed jobs.
+        self.assertEqual(checks.owed_waits(run, {"b": 320}, "urgent"), [])
+
+    def test_priorities_must_be_the_expected_ones(self):
+        wrong = self.urgent_run()
+        wrong[1]["priority"] = 0  # the urgent job had no priority class
+        self.assertEqual(self.failed(wrong, self.PREEMPT), ["policy-priorities"])
+        self.assertEqual(self.failed(self.urgent_run(), dict(self.PREEMPT, priorities={"urgent": 0, "research": 0})),
+                         ["policy-priorities"])
+
+    def test_tier_cap(self):
+        # Research holds 8 nodes (256 CPU) of a's 10: within a 256 CPU cap.
+        run = [job("x", "a", 8, 0, (0, 2)), job("u", "a", 2, 0.5, (0.5, 1), tier="urgent")]
+        cap = {"borrowing": "none", "evictions": "none", "tier_cap": {"team": "a", "tier": "research", "cpu": 256}}
+        self.assertEqual(self.failed(run, cap), [])
+        self.assertEqual(self.failed(run, dict(cap, tier_cap={"team": "a", "tier": "research", "cpu": 224})),
+                         ["policy-tier-cap"])
+        # Back to back at one moment is not both at once.
+        handover = [job("x", "a", 8, 0, (0, 1)), job("y", "a", 8, 0, (1, 2))]
+        self.assertEqual(checks.peak_held(handover, "a", "research"), 256)
+
     def test_evictions_must_have_the_expected_reason(self):
         RECLAIM = dict(self.BORROW, evictions="some", eviction_reason="InCohortReclamation")
         evicted = [dict(job("x", "a", 10, 0, (0, 1, "evicted"), (1, 2)), evicted_by=["InCohortReclamation"]),
@@ -468,6 +526,75 @@ class TraceTest(unittest.TestCase):
         before = count()
         p["streams"][0]["rate_factor"] = 10
         self.assertAlmostEqual(count() / before, 10, delta=1)
+
+    def test_configs_are_consistent(self):
+        k1 = HERE.parent
+        for path in sorted((HERE / "configs").glob("*.json")):
+            c = json.loads(path.read_text())
+            for m in c.get("extra_manifests", []):
+                self.assertTrue((k1 / m).exists(), (path.name, m))
+            # A run with priority classes expects their values; one without expects 0.
+            classes = c.get("priority_classes", {})
+            values = {"pre-open-urgent": 1000, "research": 100, "backfill": 10}
+            for tier, value in c["expect"].get("priorities", {}).items():
+                self.assertEqual(value, values[classes[tier]] if tier in classes else 0, (path.name, tier))
+            if "reserved" in c:
+                self.assertIn(c["reserved"]["tier"], c.get("queues", {}), path.name)
+
+    def test_job_labels_follow_the_config(self):
+        import run
+        j = {"id": "u", "team": "equities", "tier": "urgent", "nodes": 1, "runtime_s": 60}
+        plain = run.job_manifest(j, 60)["metadata"]["labels"]
+        self.assertEqual(plain["kueue.x-k8s.io/queue-name"], "equities")
+        self.assertNotIn("kueue.x-k8s.io/priority-class", plain)
+        slice_ = json.loads((HERE / "configs/slice.json").read_text())
+        self.assertEqual(run.job_manifest(j, 60, slice_)["metadata"]["labels"]["kueue.x-k8s.io/queue-name"], "equities-urgent")
+        preempt = json.loads((HERE / "configs/preempt.json").read_text())
+        labels = run.job_manifest(j, 60, preempt)["metadata"]["labels"]
+        self.assertEqual((labels["kueue.x-k8s.io/queue-name"], labels["kueue.x-k8s.io/priority-class"]),
+                         ("equities", "pre-open-urgent"))
+
+    def test_queue_watch_keeps_each_queue_apart(self):
+        import run
+        w = object.__new__(run.QueueWatch)
+        w.teams, w.series = {"equities"}, {"usage": {}, "borrowed": {}}
+
+        def cq(name, total, team=None):
+            meta = {"name": name, "labels": {"billy-kube/team": team} if team else {}}
+            return {"metadata": meta, "status": {"flavorsReservation": [
+                {"name": "sim-cpu", "resources": [{"name": "cpu", "total": str(total), "borrowed": "0"}]}]}}
+        w.see(cq("equities", 2144))
+        w.see(cq("equities-urgent", 64, "equities"))
+        w.see(cq("futures", 100))  # not a team of this run's
+        w.see(cq("equities", 2080))
+        self.assertEqual({k: [v for _, v in s] for k, s in w.series["usage"].items()},
+                         {"equities": [2144, 2080], "equities-urgent": [64]})
+
+    def test_usage_is_per_admitting_queue(self):
+        def v(at, uid, pods, queue=None, admitted=True):
+            return {"at": at, "uid": uid, "team": "equities", "pods": pods, "queue": queue,
+                    "status": {"conditions": [{"type": "QuotaReserved", "status": "True" if admitted else "False",
+                                               "lastTransitionTime": "x"}], "reclaimablePods": []}}
+        arrivals = [v(1, "r", 2, "equities"), v(2, "u", 1, "equities-urgent"),
+                    # Evicted: the admission is gone, but the quota went back to the slice.
+                    v(3, "u", 1, None, admitted=False), v(4, "r", 2, "equities", admitted=False)]
+        self.assertEqual(observe.usage_timeline(arrivals, 32),
+                         {"equities": [(1, 64), (4, 0)], "equities-urgent": [(2, 32), (3, 0)]})
+
+    def test_a_rarely_changing_queue_is_compared_on_its_own(self):
+        # The slice's status changes once; the research queue's often. Kueue's
+        # figures for each match that queue's Workloads, so the run passes,
+        # though a sum per team would pair new research figures with an old
+        # slice one.
+        usage = {"equities": [(1, 64), (5, 96), (9, 64)], "equities-urgent": [(2, 32)]}
+        observed = {"usage": usage, "kueue_usage": {k: [(t + 0.5, v) for t, v in s] for k, s in usage.items()},
+                    "kueue_borrowed": {}, "clock_steps": []}
+        name, ok, detail = checks.borrowing_check([], {"entitlement_cpu": {"equities": 2400}},
+                                                  {"borrowing": "none"}, observed)
+        self.assertTrue(ok, detail)
+        observed["kueue_usage"]["equities-urgent"] = [(2.5, 64)]  # a figure the slice never held
+        self.assertFalse(checks.borrowing_check([], {"entitlement_cpu": {"equities": 2400}},
+                                                {"borrowing": "none"}, observed)[1])
 
     def test_configs_are_complete(self):
         for path in sorted((HERE / "configs").glob("*.json")):

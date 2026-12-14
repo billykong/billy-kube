@@ -1,0 +1,54 @@
+{
+  "about": "Strict quotas; equities' urgent jobs go to a 256 CPU slice of its quota that lends nothing (manifests/urgent-slice.yaml). No priority.",
+  "patch": [
+    {
+      "op": "replace",
+      "path": "/spec/resourceGroups/0/flavors/0/resources/0/borrowingLimit",
+      "value": "0"
+    },
+    {
+      "op": "replace",
+      "path": "/spec/resourceGroups/0/flavors/0/resources/1/borrowingLimit",
+      "value": "0"
+    }
+  ],
+  "team_patch": {
+    "equities": [
+      {
+        "op": "replace",
+        "path": "/spec/resourceGroups/0/flavors/0/resources/0/nominalQuota",
+        "value": "2144"
+      }
+    ]
+  },
+  "extra_manifests": [
+    "manifests/urgent-slice.yaml"
+  ],
+  "queues": {
+    "urgent": "equities-urgent"
+  },
+  "reserved": {
+    "tier": "urgent",
+    "reserved_cpu": 256
+  },
+  "expect": {
+    "borrowing": "none",
+    "evictions": "none",
+    "quota_binds": true,
+    "priorities": {
+      "urgent": 0,
+      "research": 0
+    },
+    "urgent_on_time": {
+      "tier": "urgent",
+      "capacity_cpu": {
+        "equities": 256
+      }
+    },
+    "tier_cap": {
+      "team": "equities",
+      "tier": "research",
+      "cpu": 2144
+    }
+  }
+}

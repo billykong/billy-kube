@@ -93,21 +93,27 @@ def held_pods(workload):
 
 
 def usage_timeline(arrivals, cpu_per_pod):
-    """{team: [(time, CPU held)]}, a step for each change, in arrival order.
+    """{ClusterQueue: [(time, CPU held)]}, a step for each change, in arrival
+    order. A Workload counts against the ClusterQueue that admitted it
+    (its "queue"); versions without one count against the team's name,
+    which is its ClusterQueue's unless the configuration adds others.
 
     arrivals: Workload versions in the order the watch delivered them, each
-    with "at" (arrival time), "uid", "team" and "pods". The watch delivers
-    them in the order the API server stored them, so unlike the API's
-    whole-second timestamps this can order changes within a second.
+    with "at" (arrival time), "uid", "team", "pods" and maybe "queue". The
+    watch delivers them in the order the API server stored them, so unlike
+    the API's whole-second timestamps this can order changes within a second.
     """
-    held, used, out = {}, {}, {}
+    held, where, used, out = {}, {}, {}, {}
     for v in arrivals:
         cpu = held_pods(v) * cpu_per_pod
         change = cpu - held.get(v["uid"], 0)
         if change:
+            # Released where it was held: an evicted Workload loses its admission.
+            key = where.get(v["uid"]) or v.get("queue") or v["team"]
+            where[v["uid"]] = key if cpu else None
             held[v["uid"]] = cpu
-            used[v["team"]] = used.get(v["team"], 0) + change
-            out.setdefault(v["team"], []).append((v["at"], used[v["team"]]))
+            used[key] = used.get(key, 0) + change
+            out.setdefault(key, []).append((v["at"], used[key]))
     return out
 
 
@@ -128,5 +134,6 @@ def job_records(trace_jobs, created, history, t0, scale):
             intervals=[[trace_time(a), trace_time(b), outcome] for a, b, outcome in run_intervals(history.get(uid, []))],
             released=[[trace_time(t), pods] for t, pods in releases(history.get(uid, []))],
             evicted_by=eviction_reasons(history.get(uid, [])),
+            priority=(history[uid][-1].get("spec", {}).get("priority") or 0) if history.get(uid) else None,
         ))
     return records

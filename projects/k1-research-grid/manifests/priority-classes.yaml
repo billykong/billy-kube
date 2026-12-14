@@ -1,0 +1,23 @@
+# Kueue priority classes (PRD K1-10). A Job picks one with the label
+# kueue.x-k8s.io/priority-class; one without has priority 0. They order a
+# queue, and decide who may preempt whom when a ClusterQueue allows it.
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: WorkloadPriorityClass
+metadata:
+  name: pre-open-urgent
+value: 1000
+description: Work that must run before the market opens.
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: WorkloadPriorityClass
+metadata:
+  name: research
+value: 100
+description: Ordinary research jobs.
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: WorkloadPriorityClass
+metadata:
+  name: backfill
+value: 10
+description: Work that only uses what nobody else wants.

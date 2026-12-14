@@ -37,6 +37,12 @@ Each question gives the decision it informs, the configurations compared, the me
 - **Swept:** run time of the jobs that get preempted, and how often urgent work arrives.
 - **Prediction:** preemption is cheaper when ordinary jobs are short, and the reserved slice is cheaper once they run for hours. Both meet a "seconds to admission" target.
 - **Would surprise us:** preemption costing more than the slice even with short jobs (for example because one urgent job evicts many small ones); or admission taking more than seconds under preemption.
+- **Setup (decided 2026-12-15, before any Q2 run):**
+  - *Strict quotas underneath* (`borrowingLimit: 0`), so the only thing that differs between configurations is how urgent work is treated. With borrowing on, an urgent job could also wait for another team's borrowed work, which is Q1's question.
+  - *Urgent work goes to equities only*, the team that asks for 1.2 times its quota all day, so its queue is never empty and urgent work can't get in by luck. Urgent jobs are 1-8 nodes and 5-30 minutes long, about 4% of equities' quota on average (roughly 100 CPU, a few jobs an hour); futures and options are as in Q1.
+  - *Four configurations*, one change at a time: **baseline** (urgent jobs have no priority, first come first served); **priority** (`pre-open-urgent` priority class, so urgent jobs jump the queue but evict nothing); **preempt** (priority plus `withinClusterQueue: LowerPriority`); **slice** (a 256 CPU ClusterQueue for equities' urgent work that lends nothing, carved out of equities' 2400, with no priority or preemption). *Priority* isn't in the comparison above; it's there because queue-jumping alone may already meet the target, and then the other two would have to beat it.
+  - *Each run proves its policy:* preempt runs' evictions must all be `InClusterQueue`, and every urgent job that fits in equities' quota once research work is evicted must start within 4 s. Slice runs must never let research use the slice, and every urgent job that fits in the slice must start within 4 s.
+  - *Cost* in CPU-hours: thrown-away research work for preempt, the slice's idle CPU-hours for slice.
 
 ### Q3. Does fair sharing stop the loudest team from winning?
 
