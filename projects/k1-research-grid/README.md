@@ -10,9 +10,39 @@ Requirements and status: [docs/prd/projects/k1-research-compute-grid.md](../../d
 
 The PRD has the full questions, with predictions written before any run. In short:
 
-1. **Q1:** should teams lend idle quota to each other? First result below; reclaim and the sweep are still to come.
+1. **Q1:** should teams lend idle quota to each other? Strict quotas, borrowing and borrowing with reclaim compared below on one trace shape; the sweep (M4) is still to come.
 2. **Q2:** what does urgent work cost, and who should pay for it? Not started.
 3. **Q3:** does fair sharing stop the loudest team from winning? Not started.
+
+## Q1, with reclaim: lenders taking their quota back
+
+**Reclaim works, and on this trace it changes almost nothing.** When a team wanted back quota it had lent, its job started within 2 s (2 trace minutes) instead of up to 12. That cost the borrower 0-17 evictions a run, and under 0.4% of the CPU-hours it ran was thrown away. Everything else, including the lenders' p99 wait, came out the same as borrowing without reclaim, because the lenders' long waits came from their own bursts, which reclaim can't help.
+
+Reclaim is `reclaimWithinCohort: Any` (`harness/configs/reclaim.json`), on the same three traces as below. Cells are the median of three seeds (min to max).
+
+| | Strict quotas | Borrowing | Borrowing + reclaim |
+| --- | --- | --- | --- |
+| Grid utilisation | 70% (61 to 76) | 77% (70 to 82) | 77% (70 to 83) |
+| Equities p99 wait (borrower) | 3.37 h (1.87 to 3.78) | 0.20 h (0.17 to 0.25) | 0.20 h (0.17 to 0.25) |
+| Futures p99 wait (lender) | 0.28 h (0 to 0.63) | 0.20 h (0 to 0.22) | 0.18 h (0 to 0.22) |
+| Options p99 wait (lender) | 0.80 h (0.65 to 1.02) | 0.22 h (0.05 to 0.22) | 0.13 h (0.12 to 0.20) |
+| Jobs owed their own quota that waited over 1 trace min, per seed | 0, 0, 0 | 4, 0, 13 (worst 12 min) | 0, 0, 1 (worst 2 min) |
+| Borrowed jobs evicted, per seed | none | none | 5, 0, 17 |
+| CPU-hours thrown away, per seed | none | none | 19, 0, 149 (at most 0.35% of the job CPU-hours) |
+
+A job is **owed** its own quota if, when submitted, its team's CPU in use plus its own queued jobs plus this one fit in the team's quota.
+
+| Prediction | Result |
+| --- | --- |
+| With reclaim, the lender's p99 wait stays close to the strict baseline | **Moot here.** Borrowing alone already left it below the strict baseline (see the first look below), and reclaim kept it there. The options difference between the last two columns is run-to-run noise: it shows on seed 2, where nothing was evicted |
+| With reclaim, the cost moves to thrown-away borrowed work | **Right, and small.** Kueue evicted borrowed jobs that had run only 0-7 trace minutes, so little work was lost. The 22 evictions hit 18 jobs (some twice); all 18 requeued and finished |
+| Would surprise us: the lender's p99 wait rising noticeably even with reclaim | **Didn't happen** |
+
+**Why reclaim barely shows.** Most of the lenders' long waits came when they were themselves over quota, for example options at 3,488 CPU against its 2,000 on seed 2. Reclaim only gives a team back its *own* share, so those jobs waited under every policy that lends. On seed 2 no lender ever wanted its own share back while it was lent, and Kueue rightly evicted nothing.
+
+**What this doesn't show.** As in the first look, the grid was seldom full and the borrower's jobs were short (median 1 h), so a lender kept waiting without reclaim lost at most 12 minutes. Reclaim's value grows with the borrower's job length, which is the M4 sweep.
+
+The runs are in `results/m3/`: strict, borrowing and reclaim on seed 3 from commit `b3181e7`, and reclaim on seeds 1 and 2 from `05d7b67`. Between the two commits only the checks changed (see "How a run is measured"), so the runs themselves are the same. Two earlier reclaim runs on seeds 1 and 2 failed the grid-keeps-up check and are kept there, left out of the table (see "Findings so far").
 
 ## Q1, first look: strict quotas against borrowing
 
@@ -72,12 +102,12 @@ The three nominal quotas add up to the 6400 CPUs of the simulated CPU nodes; mem
 ```bash
 make k1-up        # cluster, Kueue, KWOK, 216 fake nodes, queues (about 1.5-3.5 min)
 make k1-verify    # milestone 1 checks, saved to results/verify-<timestamp>.txt
-make k1-run       # replay a trace per policy and seed, saved to results/m2/ (about 13 min per run)
+make k1-run       # replay a trace per policy and seed, saved to results/m3/ (about 13 min per run)
 make k1-compare   # medians, spread and per-seed differences as a table
 make k1-down
 ```
 
-`make k1-run` takes `K1_TRACE`, `K1_CONFIGS` and `K1_SEEDS` (defaults `q1`, `strict,borrow` and `1,2,3`). It deletes all Jobs in the team namespaces first. Don't run `k1-verify` at the same time.
+`make k1-run` takes `K1_TRACE`, `K1_CONFIGS`, `K1_SEEDS` and `K1_RESULTS` (defaults `q1`, `strict,borrow,reclaim`, `1,2,3` and `m3`; `make k1-compare` reads the same folder). It deletes all Jobs in the team namespaces first. Don't run `k1-verify` at the same time.
 
 `K1_CPU_NODES` and `K1_GPU_NODES` resize the simulated grid (`make k1-nodes`); the quotas assume the defaults. `K1_CLUSTER` changes the cluster name. The scripts use a kubeconfig holding only the grid cluster, so they can't act on another cluster by accident.
 
@@ -91,7 +121,7 @@ make k1-down
 - **Time runs 60 times faster**: a trace hour is a real minute. API timestamps are whole seconds, so a trace minute is the finest step any wait can show.
 - **Jobs are submitted on schedule**, however far behind the grid is. Waiting for it would hide the queueing.
 - **History comes from a watch.** Kueue overwrites a Workload's conditions when a job is evicted and admitted again, so the final state can't say how often it ran.
-- **A run has to prove itself** (`checks.py`). It fails if a job is lost, the grid falls behind, or the policy named on the run didn't take effect: nobody borrowed in a borrowing run, or a strict run where no quota ever held a job back. Failed runs are left out of comparisons.
+- **A run has to prove itself** (`checks.py`). It fails if a job is lost, the grid falls behind, or the policy named on the run didn't take effect: nobody borrowed in a borrowing run, or a strict run where no quota ever held a job back. In a reclaim run, every job owed its team's own quota must start within 4 s, and every eviction must be a reclaim. Failed runs are left out of comparisons.
 - **The records are checked against Kueue's own books.** A watch on the ClusterQueues records each team's CPU as Kueue reports it. Every figure Kueue shows must be one the Workloads really held within 2 s, and the two must end on the same figure. Kueue's status can be a moment stale, so exact agreement can't be required (see "Findings so far"). On simulated records bugs, the rule caught a job missing from the records in 117 of 120 trials, and releases recorded 0.5 s late in every run (`results/borrow-check/`).
 - **Times come from a clock that doesn't step.** Arrival times, and how late each job was submitted, use a monotonic clock. A run fails if the wall clock steps by a second or more.
 - **The metrics are tested on made-up jobs with known answers** (`harness_test.py`, part of `make test`).
@@ -136,6 +166,8 @@ To try the `Warn` case yourself, patch the binding to `Warn`, then put it back w
 - **Kueue gives quota back pod by pod.** When a pod completes, its quota can go to the next job seconds before its own job is marked Finished (`reclaimablePods` in the Workload's status). With the controller manager throttled, a job's pods finished over several seconds, so this happened often. Counting quota as held until Finished made strict runs look up to 432 CPU over quota, and failed the first batch of runs. *Correction (2026-12-13):* M2 said counting these releases fixed that. In fact, once the limit was raised, a job's pods finished in the same second and Kueue stopped releasing early: none of the runs since has recorded an early release. The harness still accounts for them, but only its unit tests exercise that code.
 - **Kueue's ClusterQueue status can be stale for seconds.** It's written a little after the Workloads change, and one write can land after a newer one. Once, Kueue showed the right figure, replaced it 0.08 s later with an older one, and kept that for 8.6 s, until the next change. Compare it with the Workloads allowing for that, or read it after things settle.
 - **WSL2 steps its clock back** by about 0.7 s every 32 s after a few hours' uptime. API timestamps then make jobs look submitted up to 2 s early. Time anything that matters with a monotonic clock.
+- **Whether reclaim evicts anything depends on the trace.** M3's first check required every reclaim run to evict something, and seed 2 failed it although Kueue did the right thing. Check the policy's promise instead: owed jobs start on time. That check fails borrowing without reclaim on seeds 1 and 3, and passes all reclaim runs.
+- **Runs right after a reboot can fall behind.** Two reclaim runs had a burst of 6-8 jobs each finishing 4-7 s late, and failed the grid-keeps-up check. One started 3 minutes after the machine booted. Reruns on a settled machine passed, so `make k1-run` should wait a few minutes after boot. The cause of the other burst wasn't found.
 - **KWOK nodes need an address the cluster can route to.** By default they got KWOK's own pod IP, and after a restart kindnet crashed on it and took the pod network down. `scripts/nodes.sh` gives them the Docker network's gateway instead.
 
 ## Caveats

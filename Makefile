@@ -88,17 +88,18 @@ k1-nodes:
 k1-verify:
 	$(K1)/scripts/verify.sh
 
-# Replays a trace under each configuration and seed; saves to results/m2/.
-# About 10 minutes per run with the q1 trace.
+# Replays a trace under each configuration and seed; saves to results/$(K1_RESULTS)/.
+# About 13 minutes per run with the q1 trace.
 K1_TRACE ?= q1
-K1_CONFIGS ?= strict,borrow
+K1_CONFIGS ?= strict,borrow,reclaim
 K1_SEEDS ?= 1,2,3
+K1_RESULTS ?= m3
 k1-run:
-	$(K1)/harness/run.sh --trace $(abspath $(K1)/harness/traces/$(K1_TRACE).json) --configs $(K1_CONFIGS) --seeds $(K1_SEEDS)
+	$(K1)/harness/run.sh --trace $(abspath $(K1)/harness/traces/$(K1_TRACE).json) --configs $(K1_CONFIGS) --seeds $(K1_SEEDS) --out $(abspath $(K1)/results/$(K1_RESULTS))
 
 # Median (min to max) per configuration, and per-seed differences from the first.
 k1-compare:
-	python3 $(K1)/harness/compare.py --configs $(K1_CONFIGS) $(K1)/results/m2
+	python3 $(K1)/harness/compare.py --configs $(K1_CONFIGS) $(K1)/results/$(K1_RESULTS)
 
 k1-down:
 	kind delete cluster --name $(K1_CLUSTER)

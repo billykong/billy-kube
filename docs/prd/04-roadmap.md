@@ -38,7 +38,7 @@ This track runs after the agentic-systems track's projects 1-4 (see billy-notes 
 ### K1: Research compute grid
 1. **Done** (2026-11-24, WSL2). Grid and queues: kind + pinned Kueue + KWOK grid; three team ClusterQueues in a cohort with borrowing; queue-name admission policy; `make k1-verify`.
 2. **Done, apart from the fair-sharing check** (2026-12-13, WSL2; that check comes with fair sharing in milestone 3). Measurement harness: seeded trace generator, metrics derived from API timestamps (tested on known answers), and a check that fails a run whose policy didn't apply.
-3. **Next.** Configurations under test, each added when a question needs it: priority classes, reclaim by preemption, urgent preemption vs a reserved slice, fair sharing and admission fair sharing, a no-Kueue baseline.
+3. **In progress** (reclaim by preemption done 2026-12-14, with Q1 compared across strict, borrowing and reclaim). Configurations under test, each added when a question needs it: priority classes, reclaim by preemption, urgent preemption vs a reserved slice, fair sharing and admission fair sharing, a no-Kueue baseline.
 4. Experiments: the three decision questions (lend idle quota? cost of urgent work? does fair sharing stop the loudest team?), 3+ seeds and a swept trace parameter each, results written against predictions.
 5. Real workload: ITCH parameter-sweep backtest on the real worker, to check the simulated job shapes.
 6. Writeup: answers to the three questions; blog post arguing that a grid's fairness is measured, not configured.
