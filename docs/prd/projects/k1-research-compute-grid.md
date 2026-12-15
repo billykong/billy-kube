@@ -43,6 +43,7 @@ Each question gives the decision it informs, the configurations compared, the me
   - *Four configurations*, one change at a time: **baseline** (urgent jobs have no priority, first come first served); **priority** (`pre-open-urgent` priority class, so urgent jobs jump the queue but evict nothing); **preempt** (priority plus `withinClusterQueue: LowerPriority`); **slice** (a 256 CPU ClusterQueue for equities' urgent work that lends nothing, carved out of equities' 2400, with no priority or preemption). *Priority* isn't in the comparison above; it's there because queue-jumping alone may already meet the target, and then the other two would have to beat it.
   - *Each run proves its policy:* preempt runs' evictions must all be `InClusterQueue`, and every urgent job that fits in equities' quota once research work is evicted must start within 4 s. Slice runs must never let research use the slice, and every urgent job that fits in the slice must start within 4 s.
   - *Cost* in CPU-hours: thrown-away research work for preempt, the slice's idle CPU-hours for slice.
+- **So far (2026-12-15):** one trace shape (research jobs of about an hour), three seeds. Preemption got every urgent job started within 3 trace minutes, as near to "at once" as the harness resolves, and threw away 130 CPU-hours (67-301), 0.3-1.2% of equities' work. The 256 CPU slice left 1,169 CPU-hours idle (644-1,232) and still missed the target: urgent bursts filled it, and urgent jobs queued inside it for up to 84 minutes. Priority alone cut the urgent p99 from 81 to 18 minutes. Equities' research paid under every option (p99 2.5 h to 3.9 h, 4.6 h with the slice); futures and options didn't notice. The first prediction held for short jobs; the second held for preemption only. Where the answer flips needs the run-time and urgent-rate sweep (M4). Details in the project README.
 
 ### Q3. Does fair sharing stop the loudest team from winning?
 
@@ -90,9 +91,9 @@ Built before any new policy, so the first comparison (strict quotas against borr
 
 | ID | Requirement | Priority | Status |
 | --- | --- | --- | --- |
-| K1-30 | A load generator submits jobs per team from a seeded trace (arrival rate, size and run-time distributions per team, a loud team, an urgent stream). The trace parameters and seed are saved with the results. | Must | **Partial**: `harness/tracegen.py`, `traces/q1.json`; trace, parameters and seed saved in each run. The loud team and urgent stream can be described but have no trace yet (Q2, Q3) |
+| K1-30 | A load generator submits jobs per team from a seeded trace (arrival rate, size and run-time distributions per team, a loud team, an urgent stream). The trace parameters and seed are saved with the results. | Must | **Partial**: `harness/tracegen.py`, `traces/q1.json`; trace, parameters and seed saved in each run. `traces/q2.json` adds the urgent stream (Q2). The loud team has no trace yet (Q3) |
 | K1-31 | Per run, derived by script from the API objects' timestamps (not from dashboards): queue wait p50/p99/max per team and priority, utilisation over time, each team's share against entitlement over time and Jain's index, CPU-hours thrown away by preemption, CPU-hours of reserved capacity left idle, jobs completed. | Must | **Done**: `harness/observe.py`, `metrics.py`; `make k1-run`, output in `results/m2/`. Jain's index is per one-hour window |
-| K1-34 | A run fails if the policy it claims to test didn't apply: no workload borrowed in a borrowing run, no eviction in a preemption run, shares unchanged when fair sharing is on (LAB-15). | Must | **Partial**: `harness/checks.py` covers borrowing, strict quotas, evictions and their reasons, and reclaim (owed jobs start within 4 s; required evictions were dropped because they depend on the trace); runs that fail are left out by `make k1-compare`. The fair-sharing check comes with K1-20 |
+| K1-34 | A run fails if the policy it claims to test didn't apply: no workload borrowed in a borrowing run, no eviction in a preemption run, shares unchanged when fair sharing is on (LAB-15). | Must | **Partial**: `harness/checks.py` covers borrowing, strict quotas, evictions and their reasons, reclaim (owed jobs start within 4 s; required evictions were dropped because they depend on the trace), priorities, urgent work on time and the slice's cap; runs that fail are left out by `make k1-compare`. The fair-sharing check comes with K1-20 |
 | K1-36 | The metric scripts are tested on a hand-made set of workloads whose answers are known (for example one job waiting exactly 60 s), so a wrong metric fails a test, not a conclusion. | Must | **Done**: `harness/harness_test.py`, run by `make test` |
 
 ### M3. Configurations under test
@@ -101,11 +102,11 @@ Each configuration is added when a question needs it, not as a feature in its ow
 
 | ID | Requirement | For | Priority | Status |
 | --- | --- | --- | --- | --- |
-| K1-10 | WorkloadPriorityClasses `pre-open-urgent`, `research` and `backfill`. | Q2 | Must | Planned |
+| K1-10 | WorkloadPriorityClasses `pre-open-urgent`, `research` and `backfill`. | Q2 | Must | **Done**: `manifests/priority-classes.yaml` (1000, 100, 10), installed by `scripts/up.sh`; set per job by the Job label, checked per run (`policy-priorities`). `backfill` is defined but no trace uses it yet |
 | K1-11 | Reclaim of lent quota by preempting the borrower (`reclaimWithinCohort`), with reclaim time recorded. | Q1 | Must | **Done**: `harness/configs/reclaim.json`; reclaim wait recorded (`reclaim_wait_h`) and checked (`policy-reclaim-on-time`) |
-| K1-12 | Urgent work preempts lower priority within a team (`withinClusterQueue: LowerPriority`). | Q2 | Must | Planned |
-| K1-13 | A reserved slice for urgent work, as an alternative to K1-12. | Q2 | Must | Planned |
-| K1-14 | Preempted jobs requeue and complete; none are lost (checked per run). | Q1, Q2 | Must | **Done** for reclaim: `all-jobs-finished` in every run; all 18 evicted jobs in `results/m3/` (22 evictions) finished. Recheck with Q2's priorities |
+| K1-12 | Urgent work preempts lower priority within a team (`withinClusterQueue: LowerPriority`). | Q2 | Must | **Done**: `harness/configs/preempt.json`; every eviction must be `InClusterQueue` and every urgent job that fits once research is evicted must start within 4 s (`policy-urgent-on-time`) |
+| K1-13 | A reserved slice for urgent work, as an alternative to K1-12. | Q2 | Must | **Done**: `manifests/urgent-slice.yaml` and `harness/configs/slice.json` (256 CPU carved out of equities' 2400, lending nothing); research must stay within 2,144 CPU (`policy-tier-cap`) and urgent jobs that fit in the slice must start within 4 s |
+| K1-14 | Preempted jobs requeue and complete; none are lost (checked per run). | Q1, Q2 | Must | **Done**: `all-jobs-finished` in every run. Reclaim: all 18 evicted jobs in `results/m3/` (22 evictions) finished. Urgent preemption: all 40 evicted research jobs in `results/m3-q2/` (48 evictions) finished |
 | K1-20 | Fair sharing across the cohort with per-team weights. | Q3 | Must | Planned |
 | K1-21 | Usage-decay admission fair sharing (`admissionFairSharing`). | Q3 | Must | Planned |
 | K1-37 | A configuration with no Kueue (default scheduler) for the same trace. | Q3 | Must | Planned |
@@ -114,10 +115,10 @@ Each configuration is added when a question needs it, not as a feature in its ow
 
 | ID | Requirement | Priority | Status |
 | --- | --- | --- | --- |
-| K1-32 | Each question's configurations run against the same trace, one change at a time (NFR-13). | Must | **Partial**: strict, borrowing and reclaim for Q1 (`results/m3/`) |
-| K1-33 | Each configuration runs 3 or more times with different seeds; results are medians with spread (NFR-11). | Must | **Partial**: 3 seeds each for Q1's three configurations |
+| K1-32 | Each question's configurations run against the same trace, one change at a time (NFR-13). | Must | **Partial**: strict, borrowing and reclaim for Q1 (`results/m3/`); baseline, priority, preempt and slice for Q2 (`results/m3-q2/`) |
+| K1-33 | Each configuration runs 3 or more times with different seeds; results are medians with spread (NFR-11). | Must | **Partial**: 3 seeds each for Q1's three configurations and Q2's four |
 | K1-35 | Each question's swept parameter is run at 3 or more values, so the write-up can say where the answer flips, if it does. | Must | Planned |
-| K1-38 | Each question's result is written next to its prediction, saying whether the prediction held. | Must | **Partial**: Q1 on one trace shape, all three configurations, in the project README |
+| K1-38 | Each question's result is written next to its prediction, saying whether the prediction held. | Must | **Partial**: Q1 and Q2, each on one trace shape, in the project README |
 
 ### M5. Real workload
 

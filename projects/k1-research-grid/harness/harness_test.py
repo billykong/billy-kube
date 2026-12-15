@@ -73,11 +73,18 @@ class UsageTest(unittest.TestCase):
         # b's job is evicted at 2 h; a's job starts 60 s later (in the window)
         # after waiting 1 h. a's other job starts within the window too, but
         # after its own team's eviction only: not a reclaim.
-        records = [job("borrower", "b", 5, 0, (0, 2, "evicted"), (3, 4)),
+        records = [dict(job("borrower", "b", 5, 0, (0, 2, "evicted"), (3, 4)), evicted_by=["InCohortReclamation"]),
                    job("lender", "a", 5, 1, (2 + 60 / H, 3)),
                    job("own", "b", 1, 1.5, (2 + 30 / H, 3)),
                    job("late", "a", 1, 1, (2 + 200 / H, 3))]
         self.assertEqual(metrics.reclaim_waits(records, 120), {"a": [1 + 60 / H]})
+
+    def test_preemption_in_own_queue_is_not_a_reclaim(self):
+        # The same timing, but b's job made way for b's urgent work (Q2): a
+        # starting just after it is a coincidence, not a reclaim.
+        records = [dict(job("research", "b", 5, 0, (0, 2, "evicted"), (3, 4)), evicted_by=["InClusterQueue"]),
+                   job("other", "a", 5, 1, (2 + 60 / H, 3))]
+        self.assertEqual(metrics.reclaim_waits(records, 120), {})
 
     def test_thrown_away_is_evicted_work_only_in_cpu_hours(self):
         # 2 nodes x 32 CPU x 1.5 h = 96. Forgetting nodes gives 48; adding the

@@ -143,8 +143,10 @@ def reclaim_waits(records, window_s):
     """{team: [wait in hours]} for jobs that started within window_s (trace
     seconds) after another team's job was evicted: the lender's wait when it
     had to take its quota back. API timestamps are whole seconds, so the
-    window must allow a second or two."""
-    evictions = [(b, r["team"]) for r in records for a, b, outcome in r["intervals"] if outcome == "evicted"]
+    window must allow a second or two. Only reclaims count: a job evicted
+    for urgent work in its own queue (Q2) gives no other team anything back."""
+    evictions = [(b, r["team"]) for r in records if "InCohortReclamation" in r.get("evicted_by", [])
+                 for a, b, outcome in r["intervals"] if outcome == "evicted"]
     out = {}
     for r in records:
         if not r["intervals"]:
