@@ -317,8 +317,24 @@ class CheckTest(unittest.TestCase):
         self.assertAlmostEqual(checks.held_within(usage, 9.5, 512), 0.5)   # ahead, 0.5 s before
         self.assertEqual(checks.held_within(usage, -5, 0), 0)
         self.assertEqual(checks.held_within(usage, 5, 448), float("inf"))
-        # A figure that lasted no time at all was never held.
-        self.assertEqual(checks.held_within([(1, 64), (1, 96)], 1, 64), float("inf"))
+        # A figure that lasted no time was held at that moment only.
+        self.assertEqual(checks.held_within([(1, 64), (1, 96)], 1, 64), 0)
+        self.assertEqual(checks.held_within([(1, 64), (1, 96)], 3, 64), 2)
+
+    def test_changes_together_count_in_either_order(self):
+        # 1920, then -128 and +64 0.05 s apart: Kueue may apply the +64
+        # first and show 1984, which the API's order never had.
+        usage = [(0, 1920), (10, 1792), (10.05, 1856)]
+        self.assertEqual(checks.held_within(usage, 10.04, 1984), 0)
+        self.assertAlmostEqual(checks.held_within(usage, 11, 1984), 0.95)
+        # No order of those two changes gives 2048.
+        self.assertEqual(checks.held_within(usage, 10.02, 2048), float("inf"))
+        # Changes further apart than TOGETHER_S are separate moments.
+        apart = [(0, 1920), (10, 1792), (10 + 2 * checks.TOGETHER_S, 1856)]
+        self.assertEqual(checks.held_within(apart, 10.1, 1984), float("inf"))
+        # A chain of close changes is one group: 0.06 s steps, 0.12 s in all.
+        chain = [(0, 0), (1, 32), (1.06, 96), (1.12, 224)]
+        self.assertEqual(checks.held_within(chain, 1.1, 192), 0)  # +32 skipped
 
     def test_a_stale_figure_is_allowed_up_to_the_limit(self):
         lag = checks.MAX_STATUS_LAG_S

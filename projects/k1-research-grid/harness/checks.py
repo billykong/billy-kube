@@ -48,20 +48,49 @@ MAX_STATUS_LAG_S = 2.0
 # the worst seen in the two clean reclaim runs (2 s over 397 owed jobs,
 # 2026-12-14). With borrowing and no reclaim, the same traces showed 5-12 s.
 MAX_RECLAIM_S = 4
+# Real seconds within which Workload changes count as one moment, in any
+# order. Kueue applied a job finishing and another starting, 0.002-0.05 s
+# apart, in the other order from the API, and showed the in-between total
+# (3 of 8 Q2 runs, 2026-12-14). Twice the widest gap seen.
+TOGETHER_S = 0.1
 # A wall-clock step this big would make API timestamps (whole seconds) wrong
 # by more than their rounding. WSL2 steps its clock back now and then.
 MAX_CLOCK_STEP_S = 1.0
 
 
+def held_intervals(usage):
+    """[(start, end, CPU)]: when the Workloads held each figure. Changes
+    that arrive within TOGETHER_S of each other count as one group, during
+    which any partial total of the group, in any order, counts as held:
+    Kueue may apply them in another order than the API stored them."""
+    steps = [(float("-inf"), 0)] + list(usage)
+    out = []
+    for i, (a, v) in enumerate(steps):
+        b = steps[i + 1][0] if i + 1 < len(steps) else float("inf")
+        if b > a:
+            out.append((a, b, v))
+    i = 1
+    while i < len(steps):
+        j = i
+        while j + 1 < len(steps) and steps[j + 1][0] - steps[j][0] < TOGETHER_S:
+            j += 1
+        if j > i:
+            base, sums = steps[i - 1][1], {0}
+            for k in range(i, j + 1):
+                change = steps[k][1] - steps[k - 1][1]
+                sums |= {x + change for x in sums}
+            out += [(steps[i][0], steps[j][0], base + x) for x in sums]
+        i = j + 1
+    return out
+
+
 def held_within(usage, t, value):
     """Seconds from t to the nearest moment `usage` ([(time, CPU)] steps,
     0 before the first) held exactly `value`; infinity if it never did."""
-    steps = [(float("-inf"), 0)] + list(usage)
     best = float("inf")
-    for i, (a, v) in enumerate(steps):
-        b = steps[i + 1][0] if i + 1 < len(steps) else float("inf")
-        if v == value and b > a:
-            best = min(best, 0 if a <= t < b else (a - t if t < a else t - b))
+    for a, b, v in held_intervals(usage):
+        if v == value:
+            best = min(best, 0 if a <= t <= b else (a - t if t < a else t - b))
     return best
 
 
