@@ -4,15 +4,51 @@ Share one batch grid between research teams so that idle capacity gets used, urg
 
 Requirements and status: [docs/prd/projects/k1-research-compute-grid.md](../../docs/prd/projects/k1-research-compute-grid.md).
 
-**Status:** milestones 1 (grid and queues) and 2 (measurement harness) are built, with a first result for Q1. Next is M3: reclaim by preemption, which Q1 needs for its full answer.
+**Status:** milestones 1 (grid and queues) and 2 (measurement harness) are built. From M3, the configurations for Q1 (reclaim) and Q2 (priority, preemption and a reserved slice) are built and compared, each on one trace shape. Next are Q3's fair-sharing configurations, then the M4 sweeps, which say where each answer flips.
 
 ## Questions
 
 The PRD has the full questions, with predictions written before any run. In short:
 
 1. **Q1:** should teams lend idle quota to each other? Strict quotas, borrowing and borrowing with reclaim compared below on one trace shape; the sweep (M4) is still to come.
-2. **Q2:** what does urgent work cost, and who should pay for it? Not started.
+2. **Q2:** what does urgent work cost, and who should pay for it? Baseline, priority, preemption and a reserved slice compared below on one trace shape; the sweep (M4) is still to come.
 3. **Q3:** does fair sharing stop the loudest team from winning? Not started.
+
+## Q2: what urgent work costs
+
+**Preemption won: urgent jobs started within 3 trace minutes, and it cost a ninth of what the reserved slice did. The slice also missed the target.** A 256 CPU slice is about 2.5 times the average urgent load, but urgent work comes in bursts. When it was full, urgent jobs queued inside it for up to 84 minutes. Both ways, equities' own research work pays; the other teams don't notice.
+
+Urgent work is a stream of 1-8 node, 5-30 minute jobs for equities only, about 4% of its quota on average (`harness/traces/q2.json`). Quotas are strict underneath, so the four configurations differ only in how urgent work is treated (`harness/configs/`). Cells are the median of three seeds (min to max), over the 7 trace hours after warm-up.
+
+| | Baseline | Priority | Preempt | Slice |
+| --- | --- | --- | --- | --- |
+| What changes | nothing: first come, first served | urgent jumps the queue (`pre-open-urgent`) | and evicts research (`withinClusterQueue: LowerPriority`) | 256 CPU of equities' 2400 held for urgent work, no priority |
+| Urgent p99 wait | 81 min (69 to 99) | 18 min (17 to 28) | 2 min (1 to 3) | 21 min (8 to 84) |
+| Equities research p99 wait | 2.5 h (1.8 to 4.2) | 3.9 h (2.3 to 5.3) | 3.9 h (2.4 to 4.9) | 4.6 h (3.3 to 5.7) |
+| Cost, CPU-hours | none | none | 130 (67 to 301) thrown away | 1,169 (644 to 1,232) left idle |
+| Research jobs evicted | none | none | 14, 17, 9 jobs per seed (17, 22, 9 evictions) | none |
+| Grid utilisation | 71% (61 to 76) | 70% (61 to 76) | 71% (61 to 76) | 68% (60 to 75) |
+
+Futures and options waited the same under all four configurations, to within a trace minute. The waits are in trace time: a trace minute is a real second, the finest step the API's timestamps can show.
+
+| Prediction | Result |
+| --- | --- |
+| Preemption is cheaper when ordinary jobs are short, and the slice is cheaper once they run for hours | **Right for short jobs.** With research jobs of about an hour, preemption threw away 130 CPU-hours where the slice left 1,169 idle: 2 to 18 times less, depending on the seed. Thrown-away work is 0.3-1.2% of the CPU-hours equities ran. Where the answer flips needs the run-time sweep (M4), not yet done |
+| Both meet a "seconds to admission" target | **Half right.** Preemption did: every urgent job started within 3 trace minutes, as near to "at once" as the harness can resolve. The slice didn't: it worked as configured, but 256 CPU was too small for the bursts (below) |
+| Would surprise us: preemption costing more than the slice even with short jobs, for example because one urgent job evicts many small ones | **Didn't happen.** There were fewer evictions than urgent jobs, and all evicted jobs requeued and finished |
+| Would surprise us: admission taking more than seconds under preemption | **Didn't happen** |
+
+**Queue-jumping alone isn't enough.** With priority but no preemption, an urgent job is next in line, but it still waits for research jobs to finish and free enough CPU. That cut the urgent p99 from 81 to 18 minutes, not to seconds.
+
+**Why the slice fell short.** Seed 2 brought 41 urgent jobs, some at the same time, and a single 8-node job fills the slice. Jobs that found room in the slice started within 4 s, but the rest queued behind each other, for up to 84 minutes. A slice big enough for the bursts would sit idle even more: it was already idle 36-69% of the time. The slice is also why research waited longest under it: research lost 256 CPU of quota all day, not only while urgent work was running.
+
+**Who pays.** Equities' research does, under every option that helps urgent work: its p99 wait rose from 2.5 h to 3.9 h. Priority alone cost research as much as preemption did, so the cost comes from urgent work going first, not from evictions. Evictions add their thrown-away work on top, but no longer wait.
+
+**What each run proves** (`checks.py`). Priority and preempt runs must give every urgent Workload priority 1000 and every research one 100. In a preempt run, every eviction must be `InClusterQueue`, and every urgent job that fits in equities' quota once research is evicted must start within 4 s. In a slice run, research must never hold more than 2,144 CPU (it peaked at exactly that), and every urgent job that fits in the free part of the slice must start within 4 s.
+
+**What this doesn't show.** One trace shape, with research jobs of about an hour, and urgent work at one rate. The sweep over research job length and urgent rate (M4) is where preemption and the slice could swap places. KWOK jobs have no checkpoints, so an evicted job restarts from zero; with checkpoints, preemption would cost less.
+
+The runs are in `results/m3-q2/`: five from commit `3da6dd2` and seven from `842358c`, which changed only the checks (see "Findings so far"). Three runs from `3da6dd2` failed that check before it was fixed, and are kept there, left out of the table. The comparison's `reclaim_wait_h` rows for preempt are an artefact of the metric, since fixed: it counted another team's job starting just after any eviction as a reclaim.
 
 ## Q1, with reclaim: lenders taking their quota back
 
@@ -95,7 +131,7 @@ Kueue and KWOK release files are downloaded once to `~/.cache/billy-kube` and ch
 | futures | 2000 | 1600 | 3600 |
 | options | 2000 | 1600 | 3600 |
 
-The three nominal quotas add up to the 6400 CPUs of the simulated CPU nodes; memory is 4 GiB per CPU. GPU quotas (`sim-gpu`) are 32, 32 and 64 GPUs, each able to borrow 32. Flavors are tried in order, so CPU-only jobs land on `sim-cpu` and GPU jobs on `sim-gpu`; only pods that select `billy-kube/pool=grid-real` can use the `real` flavor. No preemption yet: a team can't take back what it lent until reclaim is added for Q1 (M3).
+The three nominal quotas add up to the 6400 CPUs of the simulated CPU nodes; memory is 4 GiB per CPU. GPU quotas (`sim-gpu`) are 32, 32 and 64 GPUs, each able to borrow 32. Flavors are tried in order, so CPU-only jobs land on `sim-cpu` and GPU jobs on `sim-gpu`; only pods that select `billy-kube/pool=grid-real` can use the `real` flavor. There is no preemption in the base manifest: reclaim (Q1) and urgent preemption (Q2) are turned on per configuration in `harness/configs/`.
 
 ## Running it
 
@@ -107,7 +143,7 @@ make k1-compare   # medians, spread and per-seed differences as a table
 make k1-down
 ```
 
-`make k1-run` takes `K1_TRACE`, `K1_CONFIGS`, `K1_SEEDS` and `K1_RESULTS` (defaults `q1`, `strict,borrow,reclaim`, `1,2,3` and `m3`; `make k1-compare` reads the same folder). It deletes all Jobs in the team namespaces first. Don't run `k1-verify` at the same time.
+`make k1-run` takes `K1_TRACE`, `K1_CONFIGS`, `K1_SEEDS` and `K1_RESULTS` (defaults `q1`, `strict,borrow,reclaim`, `1,2,3` and `m3`; `make k1-compare` reads the same folder). For Q2: `make k1-run K1_TRACE=q2 K1_CONFIGS=baseline,priority,preempt,slice K1_RESULTS=m3-q2`. It deletes all Jobs in the team namespaces first. Don't run `k1-verify` at the same time.
 
 `K1_CPU_NODES` and `K1_GPU_NODES` resize the simulated grid (`make k1-nodes`); the quotas assume the defaults. `K1_CLUSTER` changes the cluster name. The scripts use a kubeconfig holding only the grid cluster, so they can't act on another cluster by accident.
 
@@ -122,7 +158,7 @@ make k1-down
 - **Jobs are submitted on schedule**, however far behind the grid is. Waiting for it would hide the queueing.
 - **History comes from a watch.** Kueue overwrites a Workload's conditions when a job is evicted and admitted again, so the final state can't say how often it ran.
 - **A run has to prove itself** (`checks.py`). It fails if a job is lost, the grid falls behind, or the policy named on the run didn't take effect: nobody borrowed in a borrowing run, or a strict run where no quota ever held a job back. In a reclaim run, every job owed its team's own quota must start within 4 s, and every eviction must be a reclaim. Failed runs are left out of comparisons.
-- **The records are checked against Kueue's own books.** A watch on the ClusterQueues records each team's CPU as Kueue reports it. Every figure Kueue shows must be one the Workloads really held within 2 s, and the two must end on the same figure. Kueue's status can be a moment stale, so exact agreement can't be required (see "Findings so far"). On simulated records bugs, the rule caught a job missing from the records in 117 of 120 trials, and releases recorded 0.5 s late in every run (`results/borrow-check/`).
+- **The records are checked against Kueue's own books.** A watch on the ClusterQueues records each queue's CPU as Kueue reports it. Every figure Kueue shows must be one the Workloads in that queue really held within 2 s, and the two must end on the same figure. Kueue's status can be a moment stale, and it may apply changes that land within 0.1 s of each other in either order, so exact agreement can't be required (see "Findings so far"). On simulated records bugs in 23 saved runs, the rule caught a job missing from the records in 228 of 230 trials, and releases recorded 0.5 s late in every run.
 - **Times come from a clock that doesn't step.** Arrival times, and how late each job was submitted, use a monotonic clock. A run fails if the wall clock steps by a second or more.
 - **The metrics are tested on made-up jobs with known answers** (`harness_test.py`, part of `make test`).
 
@@ -168,6 +204,9 @@ To try the `Warn` case yourself, patch the binding to `Warn`, then put it back w
 - **WSL2 steps its clock back** by about 0.7 s every 32 s after a few hours' uptime. API timestamps then make jobs look submitted up to 2 s early. Time anything that matters with a monotonic clock.
 - **Whether reclaim evicts anything depends on the trace.** M3's first check required every reclaim run to evict something, and seed 2 failed it although Kueue did the right thing. Check the policy's promise instead: owed jobs start on time. That check fails borrowing without reclaim on seeds 1 and 3, and passes all reclaim runs.
 - **Runs right after a reboot can fall behind.** Two reclaim runs had a burst of 6-8 jobs each finishing 4-7 s late, and failed the grid-keeps-up check. One started 3 minutes after the machine booted. Reruns on a settled machine passed, so `make k1-run` should wait a few minutes after boot. The cause of the other burst wasn't found.
+- **Compare Kueue's figures per ClusterQueue, never summed per team.** Each ClusterQueue's status is written on its own and can be stale on its own, so the sum of a team's two queues (research and the urgent slice) showed totals that were never true. A slice trial failed the books check by 14.8 s for that reason alone.
+- **Kueue may apply near-simultaneous changes in the other order.** When one job finished and another was admitted 0.002-0.05 s apart, Kueue's figure sometimes showed the second change without the first: a total that only exists in its order. Three Q2 runs failed the books check by 8-23 s on that, although nothing was wrong. The check now treats changes within 0.1 s of each other as one moment, in any order, and still catches the simulated bugs above.
+- **Server-side apply keeps a field that `kubectl patch` set.** Re-applying the ClusterQueue manifest didn't remove a preemption setting a previous configuration had patched in, so the manifest now writes out the preemption defaults explicitly.
 - **KWOK nodes need an address the cluster can route to.** By default they got KWOK's own pod IP, and after a restart kindnet crashed on it and took the pod network down. `scripts/nodes.sh` gives them the Docker network's gateway instead.
 
 ## Caveats

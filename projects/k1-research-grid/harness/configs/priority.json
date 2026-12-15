@@ -1,0 +1,28 @@
+{
+  "about": "Strict quotas; urgent jobs have a higher priority class, so they go first in the queue but evict nothing.",
+  "patch": [
+    {
+      "op": "replace",
+      "path": "/spec/resourceGroups/0/flavors/0/resources/0/borrowingLimit",
+      "value": "0"
+    },
+    {
+      "op": "replace",
+      "path": "/spec/resourceGroups/0/flavors/0/resources/1/borrowingLimit",
+      "value": "0"
+    }
+  ],
+  "priority_classes": {
+    "urgent": "pre-open-urgent",
+    "research": "research"
+  },
+  "expect": {
+    "borrowing": "none",
+    "evictions": "none",
+    "quota_binds": true,
+    "priorities": {
+      "urgent": 1000,
+      "research": 100
+    }
+  }
+}

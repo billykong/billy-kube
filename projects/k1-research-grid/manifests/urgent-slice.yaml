@@ -1,0 +1,43 @@
+# A reserved slice for equities' urgent work (PRD K1-13), used by
+# harness/configs/slice.json. Its 256 CPU come out of equities' 2400 (the
+# config lowers the equities ClusterQueue to 2144). It is in no cohort, so it
+# lends nothing and sits idle when there's no urgent work.
+# Label billy-kube/experiment: the harness deletes these before every run.
+# Label billy-kube/team: whose quota it is, for the harness's accounting.
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: equities-urgent
+  labels:
+    billy-kube/experiment: "true"
+    billy-kube/team: equities
+spec:
+  preemption:
+    reclaimWithinCohort: Never
+    withinClusterQueue: Never
+    borrowWithinCohort:
+      policy: Never
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: equities
+  resourceGroups:
+    - coveredResources: [cpu, memory, nvidia.com/gpu]
+      flavors:
+        - name: sim-cpu
+          resources:
+            - name: cpu
+              nominalQuota: 256
+            - name: memory
+              nominalQuota: 1024Gi
+            - name: nvidia.com/gpu
+              nominalQuota: 0
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: equities-urgent
+  namespace: equities
+  labels:
+    billy-kube/experiment: "true"
+spec:
+  clusterQueue: equities-urgent

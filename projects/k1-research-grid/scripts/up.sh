@@ -62,7 +62,7 @@ done
 "$K1_DIR/scripts/nodes.sh"
 
 log "applying flavors, team queues and the queue-name policy"
-for f in flavors teams cluster-queues queue-policy; do
+for f in flavors teams cluster-queues queue-policy priority-classes; do
   retry 40 kubectl apply --server-side -f "$K1_DIR/manifests/$f.yaml" >/dev/null
 done
 log "grid is up; run 'make k1-verify'"

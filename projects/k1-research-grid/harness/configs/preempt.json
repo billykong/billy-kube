@@ -1,0 +1,40 @@
+{
+  "about": "Strict quotas; urgent jobs have a higher priority and may evict lower-priority work in their team's queue (withinClusterQueue: LowerPriority).",
+  "patch": [
+    {
+      "op": "replace",
+      "path": "/spec/resourceGroups/0/flavors/0/resources/0/borrowingLimit",
+      "value": "0"
+    },
+    {
+      "op": "replace",
+      "path": "/spec/resourceGroups/0/flavors/0/resources/1/borrowingLimit",
+      "value": "0"
+    },
+    {
+      "op": "replace",
+      "path": "/spec/preemption/withinClusterQueue",
+      "value": "LowerPriority"
+    }
+  ],
+  "priority_classes": {
+    "urgent": "pre-open-urgent",
+    "research": "research"
+  },
+  "expect": {
+    "borrowing": "none",
+    "evictions": "any",
+    "eviction_reason": "InClusterQueue",
+    "quota_binds": true,
+    "priorities": {
+      "urgent": 1000,
+      "research": 100
+    },
+    "urgent_on_time": {
+      "tier": "urgent",
+      "capacity_cpu": {
+        "equities": 2400
+      }
+    }
+  }
+}
