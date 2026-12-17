@@ -22,7 +22,11 @@ def cpu(record):
 
 def quota_changes(record):
     """[(time, change in CPU held)]. Quota goes back pod by pod as pods complete,
-    so a job can hold less than its full size before it finishes."""
+    so a job can hold less than its full size before it finishes. Without
+    Kueue there is no quota: each pod holds its node while it runs ("pod_spans")."""
+    if record.get("pod_spans") is not None:
+        return [c for a, b in record["pod_spans"]
+                for c in [(a, CPU_PER_NODE)] + ([(b, -CPU_PER_NODE)] if b is not None else [])]
     out, back = [], 0
     for a, b, _ in record["intervals"]:
         held = record["nodes"] - back
@@ -74,6 +78,11 @@ def timeline(records, start, end):
         changes[r["submitted"]].append((1, r["team"], cpu(r)))
         for t, delta in quota_changes(r):
             changes[t].append((0, r["team"], delta))
+        if r.get("pod_spans") is not None:
+            for _, b in r["pod_spans"]:
+                if b is not None:
+                    changes[b].append((1, r["team"], -CPU_PER_NODE))
+            continue
         left = r["nodes"]
         for t, total in r.get("released", []):
             changes[t].append((1, r["team"], (r["nodes"] - total - left) * CPU_PER_NODE))
@@ -139,6 +148,29 @@ def jain_by_window(records, start, end, entitlements, window_h):
     return out
 
 
+def met_by_window(records, start, end, team, entitlement, window_h):
+    """entitlement_met for one team in each window of the run where it was owed anything."""
+    out, step, a = [], window_h * 3600, start
+    while a + step <= end:
+        met = entitlement_met(timeline(records, a, a + step), team, entitlement)
+        if met is not None:
+            out.append(met)
+        a += step
+    return out
+
+
+def partial_held_cpu_h(records, start, end):
+    """Without Kueue: CPU-hours that pods held while their job waited for
+    its other pods to start (from each pod's start to the job's start)."""
+    total = 0.0
+    for r in records:
+        if r.get("pod_spans") and r["intervals"]:
+            job_start = r["intervals"][0][0]
+            for a, _ in r["pod_spans"]:
+                total += max(0, min(job_start, end) - max(a, start)) / 3600 * CPU_PER_NODE
+    return total
+
+
 def reclaim_waits(records, window_s):
     """{team: [wait in hours]} for jobs that started within window_s (trace
     seconds) after another team's job was evicted: the lender's wait when it
@@ -194,6 +226,8 @@ def summarise(records, params, window_h=1.0, reserved=None):
             "team": team,
             "of_entitlement": share_of_entitlement(stretches, team, entitlement),
             "entitlement_met": entitlement_met(stretches, team, entitlement),
+            "entitlement_met_worst_window": min(met_by_window(records, start, end, team, entitlement, window_h),
+                                                default=None),
         }))
     windows = jain_by_window(records, start, end, entitlements, window_h)
     out.append(("grid", {
@@ -204,6 +238,7 @@ def summarise(records, params, window_h=1.0, reserved=None):
         "thrown_away_cpu_h": thrown_away_cpu_h(records, start, end),
         "evictions": sum(1 for r in records for a, b, o in r["intervals"] if o == "evicted" and start <= b < end),
         "reserved_idle_cpu_h": reserved_idle_cpu_h(records, start, end, **reserved) if reserved else 0.0,
+        "partial_held_cpu_h": partial_held_cpu_h(records, start, end),
         "jobs_completed": sum(1 for r in records if finished(r) and start <= r["intervals"][-1][1] < end),
     }))
     return out

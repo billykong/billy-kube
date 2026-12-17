@@ -1,0 +1,10 @@
+{
+  "about": "Cohort borrowing with reclaim, plus Kueue's fair sharing: pending work is admitted from the team with the lowest share of its quota first, and preemption evens out shares (preemption strategies LessThanOrEqualToFinalShare, LessThanInitialShare). Weight 1 per team: a team's share is already measured against its own quota.",
+  "patch": [
+    {"op": "replace", "path": "/spec/preemption/reclaimWithinCohort", "value": "Any"}
+  ],
+  "kueue_config": {"fairSharing": {"preemptionStrategies": ["LessThanOrEqualToFinalShare", "LessThanInitialShare"]}},
+  "expect": {"borrowing": "some", "evictions": "any",
+             "eviction_reason": ["InCohortFairSharing", "InCohortReclaimWhileBorrowing", "InCohortReclamation"],
+             "fair_sharing": true}
+}

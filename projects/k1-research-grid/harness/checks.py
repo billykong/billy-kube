@@ -4,15 +4,23 @@ Two kinds of check: the run was sound (every job ran, on time, on a grid that
 kept up), and the policy the run is named after showed up in what happened. A
 configuration file says what to expect (see configs/*.json):
 
-  borrowing   "some": a team held more than its quota; "none": no team did.
-              Either way, each team's CPU in Kueue's own ClusterQueue status
+  borrowing   "some": a team held more than its quota; "none": no team did;
+              "pool": a team held more than its entitlement in a queue
+              shared by all teams, where Kueue reports nothing borrowed.
+              Either way, each ClusterQueue's CPU in Kueue's own status
               must match the Workloads, give or take MAX_STATUS_LAG_S, or
               the records are missing something (or Kueue is).
+              "unmanaged": no Kueue at all; there must be no Workload.
   evictions   "some", "none" or "any". Reclaim runs say "any": whether a
               lender ever wants its quota back while it is lent depends on
               the trace, so a run with no evictions can still be sound.
   eviction_reason  if set, every eviction must have this reason (for
-              example InCohortReclamation: a lender taking back its quota).
+              example InCohortReclamation: a lender taking back its quota),
+              or one of these reasons, if a list.
+  fair_sharing  true: Kueue reported a weighted share above 0 for some
+              ClusterQueue, so fair sharing was on and somebody borrowed.
+  admission_fair_sharing  true: Kueue reported consumed CPU for every
+              team's LocalQueue, so its usage was being tracked.
   reclaim     true: every job that fitted in its team's own quota when it
               was submitted started within MAX_RECLAIM_S, evicting
               borrowers if it had to (PRD K1-11). Without reclaim, such a job
@@ -94,6 +102,17 @@ def held_within(usage, t, value):
     return best
 
 
+def watch_peak(usage):
+    """Most CPU held across all ClusterQueues at once, adding up each
+    queue's steps in the order the watch saw them (see usage_timeline)."""
+    steps = sorted((t, queue, v) for queue, series in usage.items() for t, v in series)
+    held, peak = {}, 0
+    for _, queue, v in steps:
+        held[queue] = v
+        peak = max(peak, sum(held.values()))
+    return peak
+
+
 def unheld(usage, kueue):
     """[(seconds, time, Kueue's figure)] for each figure Kueue showed for one
     team, worst first, with how far it is from a moment the Workloads held it.
@@ -120,7 +139,8 @@ def borrowing_check(records, params, expect, observed):
         (seconds, at, value), queue = worst
         detail += " kueue_figure_off_by_s=%.2f limit=%.1f queue=%s at_s=%.1f cpu=%d" % (
             seconds, MAX_STATUS_LAG_S, queue, at, value)
-    borrowed = seen > 0 and reported > 0 if expect["borrowing"] == "some" else seen <= 0 and reported == 0
+    borrowed = {"some": seen > 0 and reported > 0, "none": seen <= 0 and reported == 0,
+                "pool": seen > 0 and reported == 0}[expect["borrowing"]]
     return "policy-borrowing", borrowed and (worst is None or worst[0][0] <= MAX_STATUS_LAG_S), detail
 
 
@@ -222,14 +242,25 @@ def check_run(records, params, expect, observed, spec_unchanged, observed_fully)
 
     peak = peaks(records, entitlements)
     capacity = sum(entitlements.values())
-    out.append(("within-capacity", peak["grid"] <= capacity, "peak_cpu=%d capacity=%d" % (peak["grid"], capacity)))
+    # The records' times are whole API seconds, and Kueue may stamp an
+    # admission a second before the finish that made room for it, although
+    # the finish reached the API first (Q3 trial, 2026-12-18). So judge by
+    # the watch's order where there is one; without Kueue there is none.
+    held = watch_peak(observed["usage"]) if observed.get("usage") else peak["grid"]
+    out.append(("within-capacity", held <= capacity, "peak_cpu=%d peak_cpu_by_timestamps=%d capacity=%d" % (
+        held, peak["grid"], capacity)))
     out.append(("policy-unchanged-during-run", spec_unchanged, ""))
 
-    out.append(borrowing_check(records, params, expect, observed))
+    if expect["borrowing"] == "unmanaged":
+        out.append(("policy-no-kueue", observed.get("workloads") == 0, "workloads=%s" % observed.get("workloads")))
+    else:
+        out.append(borrowing_check(records, params, expect, observed))
 
     evictions = sum(1 for r in records for i in r["intervals"] if i[2] == "evicted")
     reasons = sorted({why for r in records for why in r.get("evicted_by", [])})
-    right_reason = "eviction_reason" not in expect or reasons in ([], [expect["eviction_reason"]])
+    allowed = expect.get("eviction_reason")
+    allowed = [allowed] if isinstance(allowed, str) else allowed
+    right_reason = allowed is None or set(reasons) <= set(allowed)
     count_ok = expect["evictions"] == "any" or (evictions > 0) == (expect["evictions"] == "some")
     out.append(("policy-evictions", count_ok and right_reason,
                 "expect=%s evictions=%d reasons=%s" % (expect["evictions"], evictions, ",".join(reasons) or "none")))
@@ -258,6 +289,15 @@ def check_run(records, params, expect, observed, spec_unchanged, observed_fully)
         out.append(("policy-priorities", not wrong, "expect=%s wrong=%d%s" % (
             ",".join("%s:%s" % kv for kv in sorted(expect["priorities"].items())), len(wrong),
             " first=" + wrong[0] if wrong else "")))
+    if expect.get("fair_sharing"):
+        shares = observed.get("fair_share", {})
+        top = max(shares.values(), default=0)
+        out.append(("policy-fair-sharing", top > 0, "max_weighted_share=%s queues_reporting=%d" % (top, len(shares))))
+    if expect.get("admission_fair_sharing"):
+        consumed = observed.get("afs_consumed", {})
+        missing = sorted(t for t in entitlements if not consumed.get(t))
+        out.append(("policy-admission-fair-sharing", not missing, "consumed_cpu=%s missing=%s" % (
+            ",".join("%s:%d" % (t, consumed.get(t, 0)) for t in sorted(entitlements)), ",".join(missing) or "none")))
     if expect.get("quota_binds"):
         out.append(("policy-quota-binds", peak["blocked_h"] > 0, "hours_blocked_with_room=%.2f" % peak["blocked_h"]))
     return out

@@ -1,0 +1,8 @@
+{
+  "about": "Admission fair sharing: one ClusterQueue for the whole grid with a LocalQueue per team, weighted by entitlement (manifests/afs-grid.yaml). Kueue admits first from the team whose decayed usage, divided by its weight, is lowest. No per-team quota and no preemption. The half-life and sampling interval are in trace time; the harness converts them to Kueue's real time.",
+  "patch": [],
+  "extra_manifests": ["manifests/afs-grid.yaml"],
+  "queues": {"research": "grid"},
+  "admission_fair_sharing": {"half_life_trace_h": 2, "sampling_trace_min": 5},
+  "expect": {"borrowing": "pool", "evictions": "none", "admission_fair_sharing": true}
+}
