@@ -102,15 +102,21 @@ def held_within(usage, t, value):
     return best
 
 
-def watch_peak(usage):
-    """Most CPU held across all ClusterQueues at once, adding up each
-    queue's steps in the order the watch saw them (see usage_timeline)."""
+def watch_peak(usage, capacity=float("inf")):
+    """(most CPU held across all ClusterQueues at once, adding up each
+    queue's steps in the order the watch saw them (see usage_timeline);
+    seconds the longest stretch over capacity lasted)."""
     steps = sorted((t, queue, v) for queue, series in usage.items() for t, v in series)
-    held, peak = {}, 0
-    for _, queue, v in steps:
+    held, peak, longest, since = {}, 0, 0, None
+    for t, queue, v in steps:
         held[queue] = v
-        peak = max(peak, sum(held.values()))
-    return peak
+        total = sum(held.values())
+        peak = max(peak, total)
+        if total > capacity and since is None:
+            since = t
+        elif total <= capacity and since is not None:
+            longest, since = max(longest, t - since), None
+    return peak, (float("inf") if since is not None else longest)
 
 
 def unheld(usage, kueue):
@@ -127,7 +133,15 @@ def borrowing_check(records, params, expect, observed):
     """policy-borrowing: borrowing happened as expected, and every figure in
     Kueue's own status was one the Workloads held within MAX_STATUS_LAG_S."""
     entitlements = params["entitlement_cpu"]
-    seen = max(peaks(records, entitlements)["over_quota"].values())
+    over = peaks(records, entitlements)["over_quota"]
+    # By the watch's order where it has the team's own queue, as for
+    # within-capacity: by whole-second timestamps a strict queue looked 48
+    # CPU over that the watch never saw (q3-strict-s1, 2026-12-19). A shared
+    # queue (admission fair sharing's pool) has no team figure: timestamps.
+    for team, series in observed.get("usage", {}).items():
+        if team in over:
+            over[team] = max(v for _, v in series) - entitlements[team] if series else 0
+    seen = max(over.values())
     reported = max((v for s in observed["kueue_borrowed"].values() for _, v in s), default=0)
     # Per ClusterQueue (a team's name, unless a configuration adds queues).
     queues = sorted(set(observed["usage"]) | set(observed["kueue_usage"]))
@@ -246,9 +260,18 @@ def check_run(records, params, expect, observed, spec_unchanged, observed_fully)
     # admission a second before the finish that made room for it, although
     # the finish reached the API first (Q3 trial, 2026-12-18). So judge by
     # the watch's order where there is one; without Kueue there is none.
-    held = watch_peak(observed["usage"]) if observed.get("usage") else peak["grid"]
-    out.append(("within-capacity", held <= capacity, "peak_cpu=%d peak_cpu_by_timestamps=%d capacity=%d" % (
-        held, peak["grid"], capacity)))
+    # Under preemption Kueue may also admit a job a few hundredths of a
+    # second before the watch sees its victim's release (0.03 s in a clean
+    # Q3 run, 2026-12-19): changes in either order, as in TOGETHER_S. The
+    # victim's pods still hold their nodes until they stop, so pods never
+    # outnumber nodes; a longer stretch over capacity fails.
+    if observed.get("usage"):
+        held, over_s = watch_peak(observed["usage"], capacity)
+    else:
+        held, over_s = peak["grid"], (float("inf") if peak["grid"] > capacity else 0)
+    out.append(("within-capacity", held <= capacity or over_s < TOGETHER_S,
+                "peak_cpu=%d peak_cpu_by_timestamps=%d capacity=%d over_capacity_s=%.3f limit=%.1f" % (
+                    held, peak["grid"], capacity, over_s, TOGETHER_S)))
     out.append(("policy-unchanged-during-run", spec_unchanged, ""))
 
     if expect["borrowing"] == "unmanaged":

@@ -161,13 +161,17 @@ def met_by_window(records, start, end, team, entitlement, window_h):
 
 def partial_held_cpu_h(records, start, end):
     """Without Kueue: CPU-hours that pods held while their job waited for
-    its other pods to start (from each pod's start to the job's start)."""
+    its other pods to start (from each pod's start to the job's start, or
+    to the pod's own end: KWOK runs each pod for the job's run time whether
+    or not the others have started, so a pod can finish before its job
+    starts; m3-q3, 2026-12-19)."""
     total = 0.0
     for r in records:
         if r.get("pod_spans") and r["intervals"]:
             job_start = r["intervals"][0][0]
-            for a, _ in r["pod_spans"]:
-                total += max(0, min(job_start, end) - max(a, start)) / 3600 * CPU_PER_NODE
+            for a, b in r["pod_spans"]:
+                stop = min(job_start, end, b if b is not None else job_start)
+                total += max(0, stop - max(a, start)) / 3600 * CPU_PER_NODE
     return total
 
 

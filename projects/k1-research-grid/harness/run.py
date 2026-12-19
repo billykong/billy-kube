@@ -213,10 +213,15 @@ class LocalQueueWatch(Watch):
 class PodWatch(Watch):
     """For runs without Kueue: when each pod of each trace job started and
     completed, from KWOK's container status, as {job id: {pod uid: (start,
-    end)}} (API timestamps; end None while running). sizes: {job id: pods}."""
+    end)}} (API timestamps; end None while running). sizes: {job id: pods}.
+
+    A pod's first finish is kept. KWOK now and then writes a second, later
+    finishedAt to a pod that has already completed, one run time after the
+    first: three pods in m3-q3, each overlapping the pod the scheduler had
+    put on its freed node (2026-12-19). Later finishes go to "rewritten"."""
 
     def __init__(self, api, sizes):
-        self.sizes, self.spans, self.finished = sizes, {}, set()
+        self.sizes, self.spans, self.finished, self.rewritten = sizes, {}, set(), []
         super().__init__(api, "/api/v1/pods?labelSelector=" + JOB_LABEL)
         if self.spans:
             self.stop()
@@ -228,8 +233,12 @@ class PodWatch(Watch):
         start = (state.get("running") or state.get("terminated") or {}).get("startedAt")
         end = (state.get("terminated") or {}).get("finishedAt")
         spans = self.spans.setdefault(job, {})
-        if start:
-            spans[pod["metadata"]["uid"]] = (start, end)
+        uid = pod["metadata"]["uid"]
+        first = spans.get(uid, (None, None))[1]
+        if first and end != first:
+            self.rewritten.append((job, uid, first, end))
+        elif start:
+            spans[uid] = (start, end)
         if sum(1 for _, e in spans.values() if e) >= self.sizes.get(job, float("inf")):
             self.finished.add(job)
 
@@ -443,6 +452,7 @@ def replay(api, jobs, params, config):
         "afs_consumed": lqs.consumed,
     }
     if pods:
+        observed["pod_end_rewrites"] = pods.rewritten
         records = observe.pod_records(jobs, created, pods.spans, t0, scale)
     else:
         records = observe.job_records(jobs, created, watch.history, t0, scale)

@@ -292,6 +292,25 @@ class NoKueueTest(unittest.TestCase):
         # p1 ran from 600 to 1800 waiting for p2: a third of an hour, 32 CPU.
         self.assertAlmostEqual(metrics.partial_held_cpu_h([j, k], 0, 6000), 32 * 1200 / H)
         self.assertAlmostEqual(metrics.partial_held_cpu_h([j], 900, 6000), 32 * 900 / H)  # clipped to the window
+        # A pod that finished before its job started held its node only while it ran.
+        early = dict(j, pod_spans=[[600, 1000], [1800, 5400]])
+        self.assertAlmostEqual(metrics.partial_held_cpu_h([early], 0, 6000), 32 * 400 / H)
+
+    def test_pod_watch_keeps_a_pods_first_finish(self):
+        import run
+        watch = run.PodWatch.__new__(run.PodWatch)
+        watch.sizes, watch.spans, watch.finished, watch.rewritten = {"j": 1}, {}, set(), []
+        pod = lambda state: {"metadata": {"uid": "p", "labels": {run.JOB_LABEL: "j"}},
+                             "status": {"containerStatuses": [{"state": state}]}}
+        watch.see(pod({"running": {"startedAt": "s"}}))
+        self.assertEqual(watch.spans, {"j": {"p": ("s", None)}})
+        watch.see(pod({"terminated": {"startedAt": "s", "finishedAt": "e1"}}))
+        watch.see(pod({"terminated": {"startedAt": "s", "finishedAt": "e1"}}))  # the same again
+        self.assertEqual(watch.rewritten, [])
+        watch.see(pod({"terminated": {"startedAt": "s", "finishedAt": "e2"}}))  # KWOK's second write
+        self.assertEqual(watch.spans, {"j": {"p": ("s", "e1")}})
+        self.assertEqual(watch.rewritten, [("j", "p", "e1", "e2")])
+        self.assertEqual(watch.finished, {"j"})
 
     def test_worst_window_of_entitlement_met(self):
         # a is owed 10 nodes for 2 h but gets 5 in the second hour only: 0 then 0.5.
@@ -385,6 +404,21 @@ class CheckTest(unittest.TestCase):
         observed["usage"] = {}  # no Kueue: the timestamps are all there is
         self.assertFalse(ok(observed)[0])
 
+    def test_capacity_allows_a_preemption_in_either_order(self):
+        # Kueue admits b's job 0.03 s before the watch sees a's victim go:
+        # changes in either order. Over for 0.1 s or more is a real overshoot.
+        records = [job("x", "a", 10, 0, (0, 2)), job("w", "b", 10, 0, (0, 2))]
+        observed = self.observed(records)
+        ok = lambda o: {n: (r, d) for n, r, d in checks.check_run(records, self.PARAMS, self.BORROW, o, True, True)}["within-capacity"]
+        observed["usage"] = {"a": [(0, 320), (60.03, 160)], "b": [(0, 320), (60.0, 480)]}
+        self.assertTrue(ok(observed)[0], ok(observed)[1])
+        self.assertIn("over_capacity_s=0.030", ok(observed)[1])
+        observed["usage"]["a"][1] = (60.1, 160)
+        self.assertFalse(ok(observed)[0])
+        observed["usage"]["a"] = [(0, 320)]  # never released: over to the end
+        self.assertFalse(ok(observed)[0])
+        self.assertEqual(checks.watch_peak(observed["usage"], 640), (800, float("inf")))
+
     def test_sound_runs_pass(self):
         self.assertEqual(self.failed(self.strict_run, self.STRICT), [])
         self.assertEqual(self.failed(self.borrow_run, self.BORROW), [])
@@ -446,13 +480,27 @@ class CheckTest(unittest.TestCase):
 
     def test_a_stale_figure_is_allowed_up_to_the_limit(self):
         lag = checks.MAX_STATUS_LAG_S
-        usage = {"a": [(0, 320), (10, 512), (10.4, 320), (20, 0)]}
-        ok = {"a": [(0, 320), (10.4 + 0.9 * lag, 512), (11 + lag, 320), (20, 0)]}
-        late = {"a": [(0, 320), (10.4 + 1.1 * lag, 512), (11 + 2 * lag, 320), (20, 0)]}
+        usage = {"a": [(0, 160), (10, 288), (10.4, 160), (20, 0)]}
+        ok = {"a": [(0, 160), (10.4 + 0.9 * lag, 288), (11 + lag, 160), (20, 0)]}
+        late = {"a": [(0, 160), (10.4 + 1.1 * lag, 288), (11 + 2 * lag, 160), (20, 0)]}
         for kueue, worst_ok in ((ok, True), (late, False)):
             observed = {"usage": usage, "kueue_usage": kueue, "kueue_borrowed": {"a": [(0, 0)]}, "clock_steps": []}
             _, passed, _ = checks.borrowing_check([], self.PARAMS, {"borrowing": "none"}, observed)
             self.assertEqual(passed, worst_ok)
+
+    def test_borrowing_by_the_watch_order(self):
+        # By whole-second timestamps a's next job starts while the last still
+        # runs: 15 nodes, 160 over quota. The watch saw the finish first.
+        records = [job("x", "a", 10, 0, (0, 1 + 1 / H)), job("y", "a", 5, 0, (1, 2))]
+        observed = self.observed(records)
+        observed["usage"] = {"a": [(0, 320), (59.0, 0), (59.5, 160), (120, 0)]}
+        observed["kueue_usage"], observed["kueue_borrowed"] = observed["usage"], {"a": [(0, 0)]}
+        borrowing = lambda o: checks.borrowing_check(records, self.PARAMS, {"borrowing": "none"}, o)
+        self.assertTrue(borrowing(observed)[1], borrowing(observed)[2])
+        observed["usage"]["a"][1:3] = [(58.5, 480), (59.0, 160)]  # the start really came first
+        observed["kueue_usage"] = observed["usage"]
+        self.assertFalse(borrowing(observed)[1])
+        self.assertIn("peak_over_quota_cpu=160", borrowing(observed)[2])
 
     def test_clock_steps(self):
         self.assertEqual(self.failed(self.strict_run, self.STRICT, steps=[-0.7, -0.7]), [])
