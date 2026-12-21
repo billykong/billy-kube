@@ -444,6 +444,7 @@ def replay(api, jobs, params, config):
         return {team: [(round(t - m0, 3), v) for t, v in steps] for team, steps in series.items()}
     observed = {
         "usage": since_m0(observe.usage_timeline(watch.arrivals, tracegen.CPU_PER_NODE)),
+        "evictions": [round(t - m0, 3) for t in observe.eviction_times(watch.arrivals)],
         "kueue_usage": since_m0(queues.series["usage"]),
         "kueue_borrowed": since_m0(queues.series["borrowed"]),
         "clock_steps": clock.steps,

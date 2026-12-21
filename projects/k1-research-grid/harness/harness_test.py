@@ -488,6 +488,33 @@ class CheckTest(unittest.TestCase):
             _, passed, _ = checks.borrowing_check([], self.PARAMS, {"borrowing": "none"}, observed)
             self.assertEqual(passed, worst_ok)
 
+    def test_capacity_allows_a_preemption_while_victims_stop(self):
+        # b reclaims at 60 s; a's evicted job releases 0.24 s later.
+        records = [job("x", "a", 10, 0, (0, 2)), job("w", "b", 10, 0, (0, 2))]
+        observed = self.observed(records)
+        ok = lambda o: {n: (r, d) for n, r, d in checks.check_run(records, self.PARAMS, self.BORROW, o, True, True)}["within-capacity"]
+        observed["usage"] = {"a": [(0, 320), (60.24, 160)], "b": [(0, 320), (60.0, 480)]}
+        self.assertFalse(ok(observed)[0])  # no eviction: a real overshoot
+        observed["evictions"] = [59.99]
+        self.assertTrue(ok(observed)[0], ok(observed)[1])
+        observed["evictions"] = [60.1]  # seen while it lasted
+        self.assertTrue(ok(observed)[0])
+        observed["evictions"] = [60.5]  # after it ended: not its cause
+        self.assertFalse(ok(observed)[0])
+        observed["evictions"] = [60.0 - checks.MAX_STATUS_LAG_S - 0.1]  # too long before
+        self.assertFalse(ok(observed)[0])
+        observed["evictions"] = [59.99]
+        observed["usage"]["a"][1] = (60.0 + checks.MAX_STATUS_LAG_S + 0.1, 160)  # too long over
+        self.assertFalse(ok(observed)[0])
+        self.assertIn("unexplained=1", ok(observed)[1])
+
+    def test_eviction_times_from_the_watch(self):
+        v = lambda at, uid, evicted: {"at": at, "uid": uid, "status": {"conditions": [
+            {"type": "Evicted", "status": "True" if evicted else "False"}]}}
+        arrivals = [v(1, "x", False), v(2, "x", True), v(3, "x", True),  # seen twice: once
+                    v(4, "y", True), v(5, "x", False), v(6, "x", True)]  # x again, after readmission
+        self.assertEqual(observe.eviction_times(arrivals), [2, 4, 6])
+
     def test_borrowing_by_the_watch_order(self):
         # By whole-second timestamps a's next job starts while the last still
         # runs: 15 nodes, 160 over quota. The watch saw the finish first.

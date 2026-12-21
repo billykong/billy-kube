@@ -102,12 +102,12 @@ def held_within(usage, t, value):
     return best
 
 
-def watch_peak(usage, capacity=float("inf")):
+def over_capacity(usage, capacity):
     """(most CPU held across all ClusterQueues at once, adding up each
     queue's steps in the order the watch saw them (see usage_timeline);
-    seconds the longest stretch over capacity lasted)."""
+    [(start, end)] of each stretch over capacity, end inf if it never ended)."""
     steps = sorted((t, queue, v) for queue, series in usage.items() for t, v in series)
-    held, peak, longest, since = {}, 0, 0, None
+    held, peak, stretches, since = {}, 0, [], None
     for t, queue, v in steps:
         held[queue] = v
         total = sum(held.values())
@@ -115,8 +115,30 @@ def watch_peak(usage, capacity=float("inf")):
         if total > capacity and since is None:
             since = t
         elif total <= capacity and since is not None:
-            longest, since = max(longest, t - since), None
-    return peak, (float("inf") if since is not None else longest)
+            stretches.append((since, t))
+            since = None
+    if since is not None:
+        stretches.append((since, float("inf")))
+    return peak, stretches
+
+
+def watch_peak(usage, capacity=float("inf")):
+    """(peak CPU, seconds the longest stretch over capacity lasted)."""
+    peak, stretches = over_capacity(usage, capacity)
+    return peak, max((b - a for a, b in stretches), default=0)
+
+
+def unexplained(stretches, evictions):
+    """Stretches over capacity that are neither changes in either order
+    (shorter than TOGETHER_S) nor a preemption: Kueue admits the preempting
+    job once its victims are evicted, and their quota shows as released
+    when their pods stop, 0.24 s later in q3-reclaim-s2 (2026-12-21). The
+    victims' pods hold their nodes until then. So a stretch up to
+    MAX_STATUS_LAG_S long passes if a Workload was evicted within
+    MAX_STATUS_LAG_S before it began, or while it lasted."""
+    return [(a, b) for a, b in stretches
+            if b - a >= TOGETHER_S and not (
+                b - a <= MAX_STATUS_LAG_S and any(a - MAX_STATUS_LAG_S <= e <= b for e in evictions))]
 
 
 def unheld(usage, kueue):
@@ -260,18 +282,19 @@ def check_run(records, params, expect, observed, spec_unchanged, observed_fully)
     # admission a second before the finish that made room for it, although
     # the finish reached the API first (Q3 trial, 2026-12-18). So judge by
     # the watch's order where there is one; without Kueue there is none.
-    # Under preemption Kueue may also admit a job a few hundredths of a
-    # second before the watch sees its victim's release (0.03 s in a clean
-    # Q3 run, 2026-12-19): changes in either order, as in TOGETHER_S. The
-    # victim's pods still hold their nodes until they stop, so pods never
-    # outnumber nodes; a longer stretch over capacity fails.
+    # Under preemption Kueue may also admit a job before the watch sees its
+    # victims' release (see unexplained). Pods never outnumber nodes: the
+    # victims' pods hold theirs until they stop.
     if observed.get("usage"):
-        held, over_s = watch_peak(observed["usage"], capacity)
+        held, stretches = over_capacity(observed["usage"], capacity)
     else:
-        held, over_s = peak["grid"], (float("inf") if peak["grid"] > capacity else 0)
-    out.append(("within-capacity", held <= capacity or over_s < TOGETHER_S,
-                "peak_cpu=%d peak_cpu_by_timestamps=%d capacity=%d over_capacity_s=%.3f limit=%.1f" % (
-                    held, peak["grid"], capacity, over_s, TOGETHER_S)))
+        held = peak["grid"]
+        stretches = [(0, float("inf"))] if held > capacity else []
+    bad = unexplained(stretches, observed.get("evictions", []))
+    longest = max((b - a for a, b in stretches), default=0)
+    out.append(("within-capacity", not bad,
+                "peak_cpu=%d peak_cpu_by_timestamps=%d capacity=%d over_capacity_s=%.3f stretches=%d unexplained=%d" % (
+                    held, peak["grid"], capacity, longest, len(stretches), len(bad))))
     out.append(("policy-unchanged-during-run", spec_unchanged, ""))
 
     if expect["borrowing"] == "unmanaged":

@@ -118,6 +118,19 @@ def usage_timeline(arrivals, cpu_per_pod):
     return out
 
 
+def eviction_times(arrivals):
+    """Arrival times at which a Workload was first seen Evicted, in the
+    watch's order. Kueue admits a preempting job once its victims are
+    evicted; their quota shows as released only when their pods stop."""
+    out, evicted = [], set()
+    for v in arrivals:
+        now = conditions(v).get("Evicted", {}).get("status") == "True"
+        if now and v["uid"] not in evicted:
+            out.append(v["at"])
+        (evicted.add if now else evicted.discard)(v["uid"])
+    return out
+
+
 def job_records(trace_jobs, created, history, t0, scale):
     """One record per trace job, with times in trace seconds from the run's start.
 
