@@ -19,9 +19,10 @@ def epoch(timestamp):
 
 
 def cpus(quantity):
-    """A CPU quantity as a number: 2400, "2400", "2k" and "500m" all occur."""
+    """A CPU quantity as a number: 2400, "2400", "2k" and "500m" all occur,
+    and admission fair sharing's decayed usage comes in nano-units ("4362310002n")."""
     text = str(quantity)
-    factor = {"m": 0.001, "k": 1000}.get(text[-1])
+    factor = {"n": 1e-9, "u": 1e-6, "m": 0.001, "k": 1000}.get(text[-1])
     return float(text[:-1]) * factor if factor else float(text)
 
 
@@ -117,6 +118,19 @@ def usage_timeline(arrivals, cpu_per_pod):
     return out
 
 
+def eviction_times(arrivals):
+    """Arrival times at which a Workload was first seen Evicted, in the
+    watch's order. Kueue admits a preempting job once its victims are
+    evicted; their quota shows as released only when their pods stop."""
+    out, evicted = [], set()
+    for v in arrivals:
+        now = conditions(v).get("Evicted", {}).get("status") == "True"
+        if now and v["uid"] not in evicted:
+            out.append(v["at"])
+        (evicted.add if now else evicted.discard)(v["uid"])
+    return out
+
+
 def job_records(trace_jobs, created, history, t0, scale):
     """One record per trace job, with times in trace seconds from the run's start.
 
@@ -135,5 +149,38 @@ def job_records(trace_jobs, created, history, t0, scale):
             released=[[trace_time(t), pods] for t, pods in releases(history.get(uid, []))],
             evicted_by=eviction_reasons(history.get(uid, [])),
             priority=(history[uid][-1].get("spec", {}).get("priority") or 0) if history.get(uid) else None,
+        ))
+    return records
+
+
+def pod_records(trace_jobs, created, spans, t0, scale):
+    """Records for a run without Kueue, from each job's pods.
+
+    The default scheduler places pods one by one, so a job may run some pods
+    while the rest wait. Each pod holds its node from start to completion
+    ("pod_spans"); the job starts when its last pod starts, and finishes
+    when its last pod completes (one interval, as if admitted then).
+
+    spans: {job id: {pod uid: (start, end)}}, API timestamps, end None while running.
+    """
+    def trace_time(t):
+        return None if t is None else round((t - t0) * scale, 1)
+
+    records = []
+    for job in trace_jobs:
+        _, timestamp = created.get(job["id"], (None, None))
+        pods = sorted([trace_time(epoch(a)), trace_time(epoch(b)) if b else None]
+                      for a, b in spans.get(job["id"], {}).values())
+        intervals = []
+        if len(pods) >= job["nodes"]:
+            start = max(a for a, _ in pods)
+            ends = [b for _, b in pods]
+            done = None not in ends
+            intervals = [[start, max(ends) if done else None, "finished" if done else "running"]]
+        records.append(dict(
+            job,
+            submitted=trace_time(epoch(timestamp)) if timestamp else None,
+            intervals=intervals, released=[], evicted_by=[], priority=None,
+            pod_spans=pods,
         ))
     return records

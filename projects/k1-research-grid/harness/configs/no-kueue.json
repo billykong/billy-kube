@@ -1,0 +1,8 @@
+{
+  "about": "No Kueue: the same Jobs, without a queue, in namespaces Kueue doesn't manage (manifests/no-kueue.yaml). The default scheduler places each pod as it comes, so a job can start some pods and wait for the rest. No quotas at all.",
+  "patch": [],
+  "extra_manifests": ["manifests/no-kueue.yaml"],
+  "namespace_prefix": "no-kueue-",
+  "no_queue": true,
+  "expect": {"borrowing": "unmanaged", "evictions": "none"}
+}

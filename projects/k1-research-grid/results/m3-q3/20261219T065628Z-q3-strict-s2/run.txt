@@ -1,0 +1,24 @@
+env date_utc=2026-12-19T06:56:29Z variant=k1-q3-strict git_commit=03dc4b2 git_dirty=0 host=LAPTOP-6L0CUJUJ env_type=wsl2 kernel=5.15.167.4-microsoft-standard-WSL2 node_kernel=5.15.167.4-microsoft-standard-WSL2 cpu_model="AMD Ryzen 5 5600H with Radeon Graphics" cpus=8 smt=1 governor=unknown turbo=unknown host_hugepages_2m=0 kind=v0.33.0 context=kind-billy-kube-grid k8s=v1.37.0 cni=kindnet unknown
+run config=strict trace=q3 seed=2 digest=fc3975ab280f jobs=1793 time_scale=60 load_equities=1.2621 load_futures=0.9732 load_options=1.5557
+check name=observation-complete result=pass
+check name=all-jobs-finished result=pass finished=1793/1793
+check name=submitted-on-time result=pass max_lag_s=0.1 limit=2
+check name=clock-steady result=fail steps=28 largest_s=1.44 limit=1.0
+check name=grid-keeps-up result=pass overhead_p50_s=1.0 overhead_p99_s=2.0 limit=4
+check name=within-capacity result=pass peak_cpu=6304 peak_cpu_by_timestamps=6304 capacity=6400 over_capacity_s=0.000 limit=0.1
+check name=policy-unchanged-during-run result=pass
+check name=policy-borrowing result=pass expect=none peak_over_quota_cpu=0 kueue_reported_cpu=0 kueue_figure_off_by_s=0.04 limit=2.0 queue=equities at_s=63.0 cpu=1760
+check name=policy-evictions result=pass expect=none evictions=0 reasons=none
+check name=policy-quota-binds result=pass hours_blocked_with_room=10.68
+check name=kueue-config-unchanged result=pass settings=none restarted=no
+metric name=queue_wait_h team=equities tier=research n=121 p50=0.0000 p99=4.9833 max=5.1500
+metric name=delay_h team=equities tier=research n=121 p50=0.0167 p99=5.0000 max=5.1667
+metric name=queue_wait_h team=futures tier=research n=22 p50=0.0000 p99=0.4000 max=0.4000
+metric name=delay_h team=futures tier=research n=22 p50=0.0167 p99=0.4167 max=0.4167
+metric name=queue_wait_h team=options tier=research n=1416 p50=3.3833 p99=5.6167 max=5.6833
+metric name=delay_h team=options tier=research n=1416 p50=3.4000 p99=5.6333 max=5.7000
+metric name=share team=equities of_entitlement=0.9362 entitlement_met=0.9444 entitlement_met_worst_window=0.8856
+metric name=share team=futures of_entitlement=0.7474 entitlement_met=0.9897 entitlement_met_worst_window=0.9579
+metric name=share team=options of_entitlement=0.9675 entitlement_met=0.9673 entitlement_met_worst_window=0.9645
+metric name=grid utilisation=0.8870 jain_window_h=1.0000 jain_p50=0.9997 jain_min=0.9975 thrown_away_cpu_h=0.0000 evictions=0 reserved_idle_cpu_h=0.0000 partial_held_cpu_h=0.0000 jobs_completed=949
+summary result=fail

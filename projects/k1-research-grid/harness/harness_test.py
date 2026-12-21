@@ -256,6 +256,69 @@ class ObserveTest(unittest.TestCase):
         self.assertEqual((gone["submitted"], gone["intervals"]), (None, []))
 
 
+class QuantityTest(unittest.TestCase):
+    def test_cpu_quantities(self):
+        for text, value in ((2400, 2400), ("2400", 2400), ("2k", 2000), ("500m", 0.5), ("250u", 0.00025)):
+            self.assertAlmostEqual(observe.cpus(text), value)
+        # Seen in a LocalQueue's admission fair sharing status (2026-12-18); a
+        # parse error there ended the watch and lost the run.
+        self.assertAlmostEqual(observe.cpus("4362310002n"), 4.362310002)
+
+
+class NoKueueTest(unittest.TestCase):
+    """Without Kueue, pods start one by one and each holds its node."""
+
+    def test_pods_hold_nodes_before_the_job_starts(self):
+        t0 = observe.epoch("2026-12-18T00:00:00Z")
+        stamp = lambda s: "2026-12-18T00:%02d:%02dZ" % divmod(s, 60)
+        spans = {"j": {"p1": (stamp(10), stamp(70)), "p2": (stamp(30), stamp(90))},
+                 "k": {"p3": (stamp(20), None)}}
+        created = {"j": ("u1", stamp(5)), "k": ("u2", stamp(5))}
+        jobs = [{"id": "j", "team": "a", "tier": "research", "nodes": 2, "t": 0, "runtime_s": 3600},
+                {"id": "k", "team": "b", "tier": "research", "nodes": 2, "t": 0, "runtime_s": 3600}]
+        j, k = observe.pod_records(jobs, created, spans, t0, 60)
+        # Trace seconds = real seconds x 60. The job starts with its last pod.
+        self.assertEqual(j["intervals"], [[1800, 5400, "finished"]])
+        self.assertEqual(metrics.wait_h(j), (1800 - 300) / H)
+        self.assertEqual(k["intervals"], [])  # one pod of two: not started, never finished
+        # But both of j's pods, and k's lone pod, held nodes while they ran.
+        self.assertEqual(sorted(metrics.quota_changes(j)), [(600, 32), (1800, 32), (4200, -32), (5400, -32)])
+        self.assertEqual(metrics.quota_changes(k), [(1200, 32)])
+        stretches = metrics.timeline([j], 0, 6000)
+        held = sum(h * sum(used.values()) for h, used, _ in stretches)
+        self.assertAlmostEqual(held, 32 * (4200 - 600 + 5400 - 1800) / H)
+        # Demand falls pod by pod too: none is left once both have completed.
+        self.assertEqual(stretches[-1][2], {"a": 0})
+        # p1 ran from 600 to 1800 waiting for p2: a third of an hour, 32 CPU.
+        self.assertAlmostEqual(metrics.partial_held_cpu_h([j, k], 0, 6000), 32 * 1200 / H)
+        self.assertAlmostEqual(metrics.partial_held_cpu_h([j], 900, 6000), 32 * 900 / H)  # clipped to the window
+        # A pod that finished before its job started held its node only while it ran.
+        early = dict(j, pod_spans=[[600, 1000], [1800, 5400]])
+        self.assertAlmostEqual(metrics.partial_held_cpu_h([early], 0, 6000), 32 * 400 / H)
+
+    def test_pod_watch_keeps_a_pods_first_finish(self):
+        import run
+        watch = run.PodWatch.__new__(run.PodWatch)
+        watch.sizes, watch.spans, watch.finished, watch.rewritten = {"j": 1}, {}, set(), []
+        pod = lambda state: {"metadata": {"uid": "p", "labels": {run.JOB_LABEL: "j"}},
+                             "status": {"containerStatuses": [{"state": state}]}}
+        watch.see(pod({"running": {"startedAt": "s"}}))
+        self.assertEqual(watch.spans, {"j": {"p": ("s", None)}})
+        watch.see(pod({"terminated": {"startedAt": "s", "finishedAt": "e1"}}))
+        watch.see(pod({"terminated": {"startedAt": "s", "finishedAt": "e1"}}))  # the same again
+        self.assertEqual(watch.rewritten, [])
+        watch.see(pod({"terminated": {"startedAt": "s", "finishedAt": "e2"}}))  # KWOK's second write
+        self.assertEqual(watch.spans, {"j": {"p": ("s", "e1")}})
+        self.assertEqual(watch.rewritten, [("j", "p", "e1", "e2")])
+        self.assertEqual(watch.finished, {"j"})
+
+    def test_worst_window_of_entitlement_met(self):
+        # a is owed 10 nodes for 2 h but gets 5 in the second hour only: 0 then 0.5.
+        records = [job("x", "a", 5, 0, (1, 2)), job("y", "a", 5, 0, (2, 3))]
+        self.assertEqual(metrics.met_by_window(records, 0, 2 * H, "a", 320, 1), [0.0, 0.5])
+        self.assertEqual(metrics.met_by_window(records, 0, 2 * H, "b", 320, 1), [])  # owed nothing
+
+
 class CheckTest(unittest.TestCase):
     """Each check must fail when the thing it names is broken."""
     PARAMS = {"time_scale": 60, "entitlement_cpu": ENT}
@@ -283,6 +346,78 @@ class CheckTest(unittest.TestCase):
     def failed(self, records, expect, spec=True, watch=True, **kueue):
         result = checks.check_run(records, self.PARAMS, expect, self.observed(records, **kueue), spec, watch)
         return [name for name, ok, _ in result if not ok]
+
+    def test_no_kueue_run_must_have_no_workloads(self):
+        expect = {"borrowing": "unmanaged", "evictions": "none"}
+        observed = dict(self.observed(self.borrow_run), workloads=0)
+        result = {n: ok for n, ok, _ in checks.check_run(self.borrow_run, self.PARAMS, expect, observed, True, True)}
+        self.assertTrue(result["policy-no-kueue"])
+        self.assertNotIn("policy-borrowing", result)
+        observed["workloads"] = 3  # Kueue took the jobs after all
+        self.assertFalse(dict((n, ok) for n, ok, _ in checks.check_run(
+            self.borrow_run, self.PARAMS, expect, observed, True, True))["policy-no-kueue"])
+
+    def test_shared_queue_borrows_without_kueue_saying_so(self):
+        # One ClusterQueue for all: a team past its entitlement borrows nothing in Kueue's eyes.
+        pool = {"borrowing": "pool", "evictions": "none"}
+        self.assertEqual(self.failed(self.borrow_run, pool, borrowed={}), [])
+        self.assertEqual(self.failed(self.strict_run, pool, borrowed={}), ["policy-borrowing"])
+        self.assertEqual(self.failed(self.borrow_run, pool), ["policy-borrowing"])  # Kueue reported borrowing
+
+    def test_eviction_reason_may_be_one_of_several(self):
+        run_ = [dict(job("x", "a", 10, 0, (0, 1, "evicted"), (1, 2)), evicted_by=["InCohortFairSharing"]),
+                job("y", "b", 5, 0, (0, 2))]
+        expect = {"borrowing": "some", "evictions": "any", "eviction_reason": ["InCohortFairSharing", "InCohortReclamation"]}
+        reasons = lambda r: {n: ok for n, ok, _ in checks.check_run(run_, self.PARAMS, dict(expect, eviction_reason=r),
+                                                                    self.observed(run_), True, True)}["policy-evictions"]
+        self.assertTrue(reasons(expect["eviction_reason"]))
+        self.assertFalse(reasons(["InCohortReclamation"]))
+        self.assertFalse(reasons("InClusterQueue"))
+
+    def test_fair_sharing_must_show_in_kueue(self):
+        expect = dict(self.BORROW, fair_sharing=True)
+        observed = dict(self.observed(self.borrow_run), fair_share={"a": 250, "b": 0})
+        check = lambda o: dict((n, ok) for n, ok, _ in checks.check_run(self.borrow_run, self.PARAMS, expect, o, True, True))
+        self.assertTrue(check(observed)["policy-fair-sharing"])
+        self.assertFalse(check(dict(observed, fair_share={}))["policy-fair-sharing"])  # fair sharing off
+        self.assertFalse(check(dict(observed, fair_share={"a": 0}))["policy-fair-sharing"])
+
+    def test_admission_fair_sharing_must_track_every_team(self):
+        expect = {"borrowing": "pool", "evictions": "none", "admission_fair_sharing": True}
+        observed = dict(self.observed(self.borrow_run, borrowed={}), afs_consumed={"a": 320, "b": 64})
+        check = lambda o: dict((n, ok) for n, ok, _ in checks.check_run(self.borrow_run, self.PARAMS, expect, o, True, True))
+        self.assertTrue(check(observed)["policy-admission-fair-sharing"])
+        self.assertFalse(check(dict(observed, afs_consumed={"a": 320}))["policy-admission-fair-sharing"])
+        self.assertFalse(check(dict(observed, afs_consumed={"a": 320, "b": 0}))["policy-admission-fair-sharing"])
+
+    def test_capacity_by_the_watch_order(self):
+        # By whole-second timestamps, b's job starts at 1 h while a's 10 nodes
+        # still run until 1 h + 1 s: 640 + 160 > 640. The watch saw a's
+        # release first, so the grid was never over.
+        records = [job("x", "a", 10, 0, (0, 1 + 1 / H)), job("w", "b", 10, 0, (0, 2)), job("y", "b", 5, 0, (1, 2))]
+        observed = self.observed(records)
+        ok = lambda o: {n: (r, d) for n, r, d in checks.check_run(records, self.PARAMS, self.BORROW, o, True, True)}["within-capacity"]
+        observed["usage"] = {"a": [(0, 320), (59.0, 0)], "b": [(0, 320), (59.5, 480), (120, 0)]}
+        self.assertTrue(ok(observed)[0], ok(observed)[1])
+        observed["usage"]["b"][1] = (58.5, 480)  # the start really came first
+        self.assertFalse(ok(observed)[0])
+        observed["usage"] = {}  # no Kueue: the timestamps are all there is
+        self.assertFalse(ok(observed)[0])
+
+    def test_capacity_allows_a_preemption_in_either_order(self):
+        # Kueue admits b's job 0.03 s before the watch sees a's victim go:
+        # changes in either order. Over for 0.1 s or more is a real overshoot.
+        records = [job("x", "a", 10, 0, (0, 2)), job("w", "b", 10, 0, (0, 2))]
+        observed = self.observed(records)
+        ok = lambda o: {n: (r, d) for n, r, d in checks.check_run(records, self.PARAMS, self.BORROW, o, True, True)}["within-capacity"]
+        observed["usage"] = {"a": [(0, 320), (60.03, 160)], "b": [(0, 320), (60.0, 480)]}
+        self.assertTrue(ok(observed)[0], ok(observed)[1])
+        self.assertIn("over_capacity_s=0.030", ok(observed)[1])
+        observed["usage"]["a"][1] = (60.1, 160)
+        self.assertFalse(ok(observed)[0])
+        observed["usage"]["a"] = [(0, 320)]  # never released: over to the end
+        self.assertFalse(ok(observed)[0])
+        self.assertEqual(checks.watch_peak(observed["usage"], 640), (800, float("inf")))
 
     def test_sound_runs_pass(self):
         self.assertEqual(self.failed(self.strict_run, self.STRICT), [])
@@ -345,13 +480,54 @@ class CheckTest(unittest.TestCase):
 
     def test_a_stale_figure_is_allowed_up_to_the_limit(self):
         lag = checks.MAX_STATUS_LAG_S
-        usage = {"a": [(0, 320), (10, 512), (10.4, 320), (20, 0)]}
-        ok = {"a": [(0, 320), (10.4 + 0.9 * lag, 512), (11 + lag, 320), (20, 0)]}
-        late = {"a": [(0, 320), (10.4 + 1.1 * lag, 512), (11 + 2 * lag, 320), (20, 0)]}
+        usage = {"a": [(0, 160), (10, 288), (10.4, 160), (20, 0)]}
+        ok = {"a": [(0, 160), (10.4 + 0.9 * lag, 288), (11 + lag, 160), (20, 0)]}
+        late = {"a": [(0, 160), (10.4 + 1.1 * lag, 288), (11 + 2 * lag, 160), (20, 0)]}
         for kueue, worst_ok in ((ok, True), (late, False)):
             observed = {"usage": usage, "kueue_usage": kueue, "kueue_borrowed": {"a": [(0, 0)]}, "clock_steps": []}
             _, passed, _ = checks.borrowing_check([], self.PARAMS, {"borrowing": "none"}, observed)
             self.assertEqual(passed, worst_ok)
+
+    def test_capacity_allows_a_preemption_while_victims_stop(self):
+        # b reclaims at 60 s; a's evicted job releases 0.24 s later.
+        records = [job("x", "a", 10, 0, (0, 2)), job("w", "b", 10, 0, (0, 2))]
+        observed = self.observed(records)
+        ok = lambda o: {n: (r, d) for n, r, d in checks.check_run(records, self.PARAMS, self.BORROW, o, True, True)}["within-capacity"]
+        observed["usage"] = {"a": [(0, 320), (60.24, 160)], "b": [(0, 320), (60.0, 480)]}
+        self.assertFalse(ok(observed)[0])  # no eviction: a real overshoot
+        observed["evictions"] = [59.99]
+        self.assertTrue(ok(observed)[0], ok(observed)[1])
+        observed["evictions"] = [60.1]  # seen while it lasted
+        self.assertTrue(ok(observed)[0])
+        observed["evictions"] = [60.5]  # after it ended: not its cause
+        self.assertFalse(ok(observed)[0])
+        observed["evictions"] = [60.0 - checks.MAX_STATUS_LAG_S - 0.1]  # too long before
+        self.assertFalse(ok(observed)[0])
+        observed["evictions"] = [59.99]
+        observed["usage"]["a"][1] = (60.0 + checks.MAX_STATUS_LAG_S + 0.1, 160)  # too long over
+        self.assertFalse(ok(observed)[0])
+        self.assertIn("unexplained=1", ok(observed)[1])
+
+    def test_eviction_times_from_the_watch(self):
+        v = lambda at, uid, evicted: {"at": at, "uid": uid, "status": {"conditions": [
+            {"type": "Evicted", "status": "True" if evicted else "False"}]}}
+        arrivals = [v(1, "x", False), v(2, "x", True), v(3, "x", True),  # seen twice: once
+                    v(4, "y", True), v(5, "x", False), v(6, "x", True)]  # x again, after readmission
+        self.assertEqual(observe.eviction_times(arrivals), [2, 4, 6])
+
+    def test_borrowing_by_the_watch_order(self):
+        # By whole-second timestamps a's next job starts while the last still
+        # runs: 15 nodes, 160 over quota. The watch saw the finish first.
+        records = [job("x", "a", 10, 0, (0, 1 + 1 / H)), job("y", "a", 5, 0, (1, 2))]
+        observed = self.observed(records)
+        observed["usage"] = {"a": [(0, 320), (59.0, 0), (59.5, 160), (120, 0)]}
+        observed["kueue_usage"], observed["kueue_borrowed"] = observed["usage"], {"a": [(0, 0)]}
+        borrowing = lambda o: checks.borrowing_check(records, self.PARAMS, {"borrowing": "none"}, o)
+        self.assertTrue(borrowing(observed)[1], borrowing(observed)[2])
+        observed["usage"]["a"][1:3] = [(58.5, 480), (59.0, 160)]  # the start really came first
+        observed["kueue_usage"] = observed["usage"]
+        self.assertFalse(borrowing(observed)[1])
+        self.assertIn("peak_over_quota_cpu=160", borrowing(observed)[2])
 
     def test_clock_steps(self):
         self.assertEqual(self.failed(self.strict_run, self.STRICT, steps=[-0.7, -0.7]), [])
@@ -577,6 +753,41 @@ class TraceTest(unittest.TestCase):
         self.assertEqual((labels["kueue.x-k8s.io/queue-name"], labels["kueue.x-k8s.io/priority-class"]),
                          ("equities", "pre-open-urgent"))
 
+    def test_no_kueue_jobs_skip_the_queues(self):
+        import run
+        j = {"id": "j", "team": "futures", "tier": "research", "nodes": 2, "runtime_s": 600}
+        m = run.job_manifest(j, 60, json.loads((HERE / "configs/no-kueue.json").read_text()))
+        self.assertEqual(m["metadata"]["namespace"], "no-kueue-futures")
+        self.assertNotIn("kueue.x-k8s.io/queue-name", m["metadata"]["labels"])
+        self.assertEqual(m["spec"]["template"]["metadata"]["labels"], {run.JOB_LABEL: "j"})  # the pod watch's handle
+        # The KWOK nodes' taint, which Kueue's flavor would otherwise tolerate for it.
+        flavors = (HERE.parent / "manifests/flavors.yaml").read_text()
+        self.assertEqual(m["spec"]["template"]["spec"]["tolerations"], [run.SIM_TOLERATION])
+        for key, value in run.SIM_TOLERATION.items():
+            self.assertIn("%s: %s" % (key, value), flavors)
+        self.assertNotIn("tolerations", run.job_manifest(j, 60)["spec"]["template"]["spec"])
+        plain = run.job_manifest(j, 60)
+        self.assertEqual((plain["metadata"]["namespace"], plain["spec"]["template"]["metadata"]["labels"]), ("futures", {}))
+
+    def test_kueue_settings_in_real_time(self):
+        import run
+        afs = json.loads((HERE / "configs/afs.json").read_text())
+        # 2 trace hours and 5 trace minutes, at 60x and at 30x.
+        self.assertEqual(run.kueue_settings(afs, {"time_scale": 60})["admissionFairSharing"],
+                         {"usageHalfLifeTime": "120s", "usageSamplingInterval": "5s"})
+        self.assertEqual(run.kueue_settings(afs, {"time_scale": 30})["admissionFairSharing"],
+                         {"usageHalfLifeTime": "240s", "usageSamplingInterval": "10s"})
+        self.assertEqual(run.kueue_settings(json.loads((HERE / "configs/strict.json").read_text()), {"time_scale": 60}), {})
+
+    def test_kueue_manifest_adds_to_the_configuration(self):
+        import run
+        base_manifest, base = run.kueue_manifest({})
+        self.assertEqual(base_manifest, run.KUEUE_CONFIG.read_text())  # nothing added: the file as it is
+        self.assertTrue(base.startswith("apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\n"))
+        manifest, text = run.kueue_manifest({"fairSharing": {"preemptionStrategies": ["LessThanInitialShare"]}})
+        self.assertEqual(text, base + 'fairSharing: {"preemptionStrategies": ["LessThanInitialShare"]}\n')
+        self.assertIn('\n    fairSharing: {"preemptionStrategies"', manifest)  # inside the ConfigMap's block
+
     def test_queue_watch_keeps_each_queue_apart(self):
         import run
         w = object.__new__(run.QueueWatch)
@@ -623,7 +834,10 @@ class TraceTest(unittest.TestCase):
         for path in sorted((HERE / "configs").glob("*.json")):
             c = json.loads(path.read_text())
             self.assertTrue(c["about"] and isinstance(c["patch"], list), path.name)
-            self.assertIn(c["expect"]["borrowing"], ("some", "none"), path.name)
+            self.assertIn(c["expect"]["borrowing"], ("some", "none", "pool", "unmanaged"), path.name)
+            self.assertEqual(c["expect"]["borrowing"] == "unmanaged", bool(c.get("no_queue")), path.name)
+            self.assertEqual(bool(c["expect"].get("admission_fair_sharing")), "admission_fair_sharing" in c, path.name)
+            self.assertEqual(bool(c["expect"].get("fair_sharing")), "fairSharing" in c.get("kueue_config", {}), path.name)
             self.assertIn(c["expect"]["evictions"], ("some", "none", "any"), path.name)
             if "eviction_reason" in c["expect"]:
                 self.assertNotEqual(c["expect"]["evictions"], "none", path.name)

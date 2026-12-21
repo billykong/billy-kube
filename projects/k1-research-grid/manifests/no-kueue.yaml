@@ -1,0 +1,26 @@
+# Namespaces for the no-Kueue configuration (PRD Q3, K1-37;
+# harness/configs/no-kueue.json). Without the billy-kube/grid-team label,
+# neither Kueue nor the queue-name guard covers them, so the default
+# scheduler places each pod as it comes. The guard on the team namespaces
+# stays on. Kept between runs; the harness empties them before each run.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: no-kueue-equities
+  labels:
+    billy-kube/no-kueue: "true"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: no-kueue-futures
+  labels:
+    billy-kube/no-kueue: "true"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: no-kueue-options
+  labels:
+    billy-kube/no-kueue: "true"
