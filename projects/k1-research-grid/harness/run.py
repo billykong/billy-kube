@@ -141,6 +141,8 @@ class WorkloadWatch(Watch):
         version = {
             "at": time.monotonic(), "uid": uid, "team": meta["namespace"],
             "pods": sum(p["count"] for p in workload.get("spec", {}).get("podSets", [])),
+            "spec": {"priority": workload.get("spec", {}).get("priority")},
+            "queue": (status.get("admission") or {}).get("clusterQueue"),
             "metadata": {"managedFields": [{"manager": m["manager"], "time": m["time"]}
                                            for m in meta.get("managedFields", [])
                                            if m["manager"] == observe.RECLAIM_MANAGER]},
@@ -152,25 +154,33 @@ class WorkloadWatch(Watch):
             self.finished.add(uid)
 
 
+def queue_team(cq):
+    """Whose quota a ClusterQueue holds: its billy-kube/team label, else its name."""
+    return cq["metadata"].get("labels", {}).get("billy-kube/team", cq["metadata"]["name"])
+
+
 class QueueWatch(Watch):
-    """Each team's CPU on sim-cpu in its ClusterQueue status, as
-    {team: [(arrival time, CPU)]}: "usage" (all it holds) and "borrowed"
-    (the part over its quota). A watch, not a poll, so nothing is missed.
+    """CPU on sim-cpu in the status of each of the teams' ClusterQueues, as
+    {ClusterQueue: [(arrival time, CPU)]}: "usage" (all it holds) and
+    "borrowed" (the part over its quota). Kept per ClusterQueue, not per team:
+    Kueue writes each one's status on its own, so a sum of two can be a
+    figure that was never true. A watch, not a poll, so nothing is missed.
     """
 
     def __init__(self, api, teams):
-        self.series = {k: {t: [] for t in teams} for k in ("usage", "borrowed")}
+        self.teams = set(teams)
+        self.series = {"usage": {}, "borrowed": {}}
         super().__init__(api, KUEUE + "/clusterqueues")
 
     def see(self, cq):
-        team = cq["metadata"]["name"]
-        if team not in self.series["usage"]:
+        if queue_team(cq) not in self.teams:
             return
+        name = cq["metadata"]["name"]
         cpu = [res for flavor in cq.get("status", {}).get("flavorsReservation", []) if flavor["name"] == "sim-cpu"
                for res in flavor["resources"] if res["name"] == "cpu"]
         for kind, field in (("usage", "total"), ("borrowed", "borrowed")):
             value = sum(observe.cpus(res.get(field, "0")) for res in cpu)
-            series = self.series[kind][team]
+            series = self.series[kind].setdefault(name, [])
             if not series or series[-1][1] != value:
                 series.append((time.monotonic(), value))
 
@@ -198,19 +208,31 @@ def queue_specs(api):
     return {cq["metadata"]["name"]: cq["spec"] for cq in api.call("GET", KUEUE + "/clusterqueues")["items"]}
 
 
+def remove_extras():
+    """Delete queues an earlier configuration added (label billy-kube/experiment)."""
+    kubectl("delete", "localqueues,clusterqueues", "-A", "-l", "billy-kube/experiment=true", "--wait=true")
+
+
 def configure(api, config, entitlements):
-    """Reset the queues to M1's, apply the configuration's patch, return the specs."""
+    """Reset the queues to M1's, apply the configuration's patches and extra
+    queues, and return the specs. A team's sim-cpu quota, over all its
+    ClusterQueues, must still be what the trace assumes."""
+    remove_extras()
     kubectl("apply", "--server-side", "--force-conflicts", "-f", str(K1_DIR / "manifests/cluster-queues.yaml"))
     for team in entitlements:
-        if config["patch"]:
-            kubectl("patch", "clusterqueue", team, "--type=json", "-p", json.dumps(config["patch"]))
-    specs = queue_specs(api)
+        for patch in (config["patch"], config.get("team_patch", {}).get(team)):
+            if patch:
+                kubectl("patch", "clusterqueue", team, "--type=json", "-p", json.dumps(patch))
+    for path in config.get("extra_manifests", []):
+        kubectl("apply", "--server-side", "-f", str(K1_DIR / path))
+    cqs = api.call("GET", KUEUE + "/clusterqueues")["items"]
     for team, cpu in entitlements.items():
-        flavor = specs[team]["resourceGroups"][0]["flavors"][0]
-        nominal = next(observe.cpus(r["nominalQuota"]) for r in flavor["resources"] if r["name"] == "cpu")
-        if flavor["name"] != "sim-cpu" or nominal != cpu:
+        nominal = sum(observe.cpus(r["nominalQuota"]) for cq in cqs if queue_team(cq) == team
+                      for f in cq["spec"]["resourceGroups"][0]["flavors"] if f["name"] == "sim-cpu"
+                      for r in f["resources"] if r["name"] == "cpu")
+        if nominal != cpu:
             raise RuntimeError("%s: the trace assumes %d CPU, the cluster's quota is %s" % (team, cpu, nominal))
-    return specs
+    return queue_specs(api)
 
 
 def clean(teams):
@@ -223,12 +245,17 @@ def clean(teams):
     raise RuntimeError("old pods or Workloads are still there")
 
 
-def job_manifest(job, scale):
-    cpu = tracegen.CPU_PER_NODE
+def job_manifest(job, scale, config=None):
+    """The Job for a trace job. The configuration may send a tier to another
+    LocalQueue ("queues") and give it a priority class ("priority_classes")."""
+    cpu, config = tracegen.CPU_PER_NODE, config or {}
+    labels = {"kueue.x-k8s.io/queue-name": config.get("queues", {}).get(job["tier"], job["team"]),
+              JOB_LABEL: job["id"], "billy-kube/tier": job["tier"]}
+    if job["tier"] in config.get("priority_classes", {}):
+        labels["kueue.x-k8s.io/priority-class"] = config["priority_classes"][job["tier"]]
     return {
         "apiVersion": "batch/v1", "kind": "Job",
-        "metadata": {"name": job["id"], "namespace": job["team"], "labels": {
-            "kueue.x-k8s.io/queue-name": job["team"], JOB_LABEL: job["id"], "billy-kube/tier": job["tier"]}},
+        "metadata": {"name": job["id"], "namespace": job["team"], "labels": labels},
         "spec": {
             "parallelism": job["nodes"], "completions": job["nodes"],
             "template": {
@@ -245,7 +272,7 @@ def job_manifest(job, scale):
     }
 
 
-def replay(api, jobs, params):
+def replay(api, jobs, params, config):
     """Submit the jobs on schedule, wait for them, return what was observed."""
     teams, scale = params["entitlement_cpu"], params["time_scale"]
     watch, queues, clock = WorkloadWatch(api), QueueWatch(api, teams), ClockWatch()
@@ -253,7 +280,7 @@ def replay(api, jobs, params):
 
     def submit(job):
         try:
-            got = api.call("POST", "/apis/batch/v1/namespaces/%s/jobs" % job["team"], job_manifest(job, scale))
+            got = api.call("POST", "/apis/batch/v1/namespaces/%s/jobs" % job["team"], job_manifest(job, scale, config))
             late[job["id"]] = round(time.monotonic() - (m0 + job["t"] / scale), 3)
             created[job["id"]] = (got["metadata"]["uid"], got["metadata"]["creationTimestamp"])
         except Exception as e:  # reported below; the job then counts as missing
@@ -312,7 +339,7 @@ def run_one(api, name, config, params, seed, out_root):
     log("%s: %d jobs, about %d min plus draining" % (out.name, len(jobs), params["hours"] * 60 / params["time_scale"]))
     clean(params["entitlement_cpu"])
     specs = configure(api, config, params["entitlement_cpu"])
-    records, observed, complete = replay(api, jobs, params)
+    records, observed, complete = replay(api, jobs, params, config)
     results = checks.check_run(records, params, config["expect"], observed, queue_specs(api) == specs, complete)
     passed = all(ok for _, ok, _ in results)
 
@@ -364,6 +391,7 @@ def main():
             for name, config in configs.items():
                 ok = run_one(api, name, config, params, seed, a.out) and ok
         clean(params["entitlement_cpu"])
+        remove_extras()
         kubectl("apply", "--server-side", "--force-conflicts", "-f", str(K1_DIR / "manifests/cluster-queues.yaml"))
     finally:
         api.close()

@@ -1,0 +1,24 @@
+{
+  "about": "Q2 baseline: strict quotas, and urgent jobs get nothing special (no priority).",
+  "patch": [
+    {
+      "op": "replace",
+      "path": "/spec/resourceGroups/0/flavors/0/resources/0/borrowingLimit",
+      "value": "0"
+    },
+    {
+      "op": "replace",
+      "path": "/spec/resourceGroups/0/flavors/0/resources/1/borrowingLimit",
+      "value": "0"
+    }
+  ],
+  "expect": {
+    "borrowing": "none",
+    "evictions": "none",
+    "quota_binds": true,
+    "priorities": {
+      "urgent": 0,
+      "research": 0
+    }
+  }
+}

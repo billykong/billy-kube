@@ -18,6 +18,14 @@ configuration file says what to expect (see configs/*.json):
               borrowers if it had to (PRD K1-11). Without reclaim, such a job
               waits for borrowed work to finish, so this fails on any trace
               where a lender wanted its quota back.
+  urgent_on_time  {"tier", "capacity_cpu": {team: CPU}}: as reclaim, but
+              for that tier's jobs only, against that capacity: the team's
+              whole quota when the tier may evict lower priorities, or the
+              slice reserved for it (PRD K1-12, K1-13).
+  tier_cap    {"team", "tier", "cpu"}: that tier never held more, for example
+              research kept out of a reserved slice.
+  priorities  {tier: value}: the priority Kueue gave each job of the tier
+              (0: no priority class), so a priority run really had them.
   quota_binds true: a job waited while the rest of the grid had room for it.
               Without this, a strict-quota run where nobody hit a quota would
               pass while testing nothing.
@@ -40,20 +48,49 @@ MAX_STATUS_LAG_S = 2.0
 # the worst seen in the two clean reclaim runs (2 s over 397 owed jobs,
 # 2026-12-14). With borrowing and no reclaim, the same traces showed 5-12 s.
 MAX_RECLAIM_S = 4
+# Real seconds within which Workload changes count as one moment, in any
+# order. Kueue applied a job finishing and another starting, 0.002-0.05 s
+# apart, in the other order from the API, and showed the in-between total
+# (3 of 8 Q2 runs, 2026-12-14). Twice the widest gap seen.
+TOGETHER_S = 0.1
 # A wall-clock step this big would make API timestamps (whole seconds) wrong
 # by more than their rounding. WSL2 steps its clock back now and then.
 MAX_CLOCK_STEP_S = 1.0
 
 
+def held_intervals(usage):
+    """[(start, end, CPU)]: when the Workloads held each figure. Changes
+    that arrive within TOGETHER_S of each other count as one group, during
+    which any partial total of the group, in any order, counts as held:
+    Kueue may apply them in another order than the API stored them."""
+    steps = [(float("-inf"), 0)] + list(usage)
+    out = []
+    for i, (a, v) in enumerate(steps):
+        b = steps[i + 1][0] if i + 1 < len(steps) else float("inf")
+        if b > a:
+            out.append((a, b, v))
+    i = 1
+    while i < len(steps):
+        j = i
+        while j + 1 < len(steps) and steps[j + 1][0] - steps[j][0] < TOGETHER_S:
+            j += 1
+        if j > i:
+            base, sums = steps[i - 1][1], {0}
+            for k in range(i, j + 1):
+                change = steps[k][1] - steps[k - 1][1]
+                sums |= {x + change for x in sums}
+            out += [(steps[i][0], steps[j][0], base + x) for x in sums]
+        i = j + 1
+    return out
+
+
 def held_within(usage, t, value):
     """Seconds from t to the nearest moment `usage` ([(time, CPU)] steps,
     0 before the first) held exactly `value`; infinity if it never did."""
-    steps = [(float("-inf"), 0)] + list(usage)
     best = float("inf")
-    for i, (a, v) in enumerate(steps):
-        b = steps[i + 1][0] if i + 1 < len(steps) else float("inf")
-        if v == value and b > a:
-            best = min(best, 0 if a <= t < b else (a - t if t < a else t - b))
+    for a, b, v in held_intervals(usage):
+        if v == value:
+            best = min(best, 0 if a <= t <= b else (a - t if t < a else t - b))
     return best
 
 
@@ -73,14 +110,16 @@ def borrowing_check(records, params, expect, observed):
     entitlements = params["entitlement_cpu"]
     seen = max(peaks(records, entitlements)["over_quota"].values())
     reported = max((v for s in observed["kueue_borrowed"].values() for _, v in s), default=0)
-    worst = max(((u, team) for team in entitlements
-                 for u in unheld(observed["usage"].get(team, []), observed["kueue_usage"].get(team, []))[:1]),
+    # Per ClusterQueue (a team's name, unless a configuration adds queues).
+    queues = sorted(set(observed["usage"]) | set(observed["kueue_usage"]))
+    worst = max(((u, queue) for queue in queues
+                 for u in unheld(observed["usage"].get(queue, []), observed["kueue_usage"].get(queue, []))[:1]),
                 key=lambda x: x[0][0], default=None)
     detail = "expect=%s peak_over_quota_cpu=%d kueue_reported_cpu=%d" % (expect["borrowing"], seen, reported)
     if worst:
-        (seconds, at, value), team = worst
-        detail += " kueue_figure_off_by_s=%.2f limit=%.1f team=%s at_s=%.1f cpu=%d" % (
-            seconds, MAX_STATUS_LAG_S, team, at, value)
+        (seconds, at, value), queue = worst
+        detail += " kueue_figure_off_by_s=%.2f limit=%.1f queue=%s at_s=%.1f cpu=%d" % (
+            seconds, MAX_STATUS_LAG_S, queue, at, value)
     borrowed = seen > 0 and reported > 0 if expect["borrowing"] == "some" else seen <= 0 and reported == 0
     return "policy-borrowing", borrowed and (worst is None or worst[0][0] <= MAX_STATUS_LAG_S), detail
 
@@ -119,19 +158,21 @@ def peaks(records, entitlements):
     return {"over_quota": over, "grid": grid_peak, "blocked_h": blocked_s / 3600}
 
 
-def owed_waits(records, entitlements):
+def owed_waits(records, entitlements, tier=None):
     """[(wait in trace seconds, record)] for each job that fitted in its
     team's own quota when it was submitted: the CPU the team held, plus its
     other jobs submitted by then and not yet started, plus this one, came to
-    no more than the team's quota. Counting the team's queued jobs, even
+    no more than the team's quota. With tier, only that tier's jobs count,
+    held or queued, and entitlements is the capacity the tier is promised. Counting the team's queued jobs, even
     ones submitted at the same moment, leaves out jobs that may rightly wait
     behind their own team's. A job that never started waits forever."""
+    records = [r for r in records if tier is None or r["tier"] == tier]
     changes = {team: sorted(c for r in records if r["team"] == team for c in quota_changes(r)) for team in entitlements}
     started = {r["id"]: r["intervals"][0][0] if r["intervals"] else float("inf") for r in records}
     out = []
     for r in records:
         s, team = r["submitted"], r["team"]
-        if s is None:
+        if s is None or team not in entitlements:
             continue
         held = sum(delta for t, delta in changes[team] if t <= s)
         queued = sum(cpu(q) for q in records if q is not r and q["team"] == team
@@ -141,12 +182,23 @@ def owed_waits(records, entitlements):
     return out
 
 
+def peak_held(records, team, tier):
+    """Most CPU the team's jobs of that tier held at once."""
+    held = peak = 0
+    # At one moment, releases before admissions.
+    for _, delta in sorted((c for r in records if r["team"] == team and r["tier"] == tier for c in quota_changes(r)),
+                           key=lambda c: (c[0], c[1])):
+        held += delta
+        peak = max(peak, held)
+    return peak
+
+
 def check_run(records, params, expect, observed, spec_unchanged, observed_fully):
     """[(check name, passed, detail)] for one run.
 
     records carry late_s, how late the job was submitted (local clock).
     observed: per team, [(arrival time, CPU)] in real seconds on a clock that
-    doesn't step: "usage" from the Workloads, "kueue_usage" and
+    doesn't step, per ClusterQueue: "usage" from the Workloads, "kueue_usage" and
     "kueue_borrowed" from the ClusterQueue status. "clock_steps": sizes of
     the wall-clock steps seen during the run (see run.py).
     """
@@ -187,6 +239,25 @@ def check_run(records, params, expect, observed, spec_unchanged, observed_fully)
         wait, worst = max(owed, key=lambda o: o[0], default=(0, {"id": "none"}))
         out.append(("policy-reclaim-on-time", not late, "owed_jobs=%d late=%d worst_s=%.1f job=%s limit=%d" % (
             len(owed), len(late), wait / scale, worst["id"], MAX_RECLAIM_S)))
+    if expect.get("urgent_on_time"):
+        u = expect["urgent_on_time"]
+        owed = owed_waits(records, u["capacity_cpu"], u["tier"])
+        late = [w for w, _ in owed if w / scale > MAX_RECLAIM_S]
+        wait, worst = max(owed, key=lambda o: o[0], default=(0, {"id": "none"}))
+        out.append(("policy-urgent-on-time", bool(owed) and not late,
+                    "tier=%s owed_jobs=%d late=%d worst_s=%.1f job=%s limit=%d" % (
+                        u["tier"], len(owed), len(late), wait / scale, worst["id"], MAX_RECLAIM_S)))
+    if expect.get("tier_cap"):
+        c = expect["tier_cap"]
+        top = peak_held(records, c["team"], c["tier"])
+        out.append(("policy-tier-cap", top <= c["cpu"], "team=%s tier=%s peak_cpu=%d cap=%d" % (
+            c["team"], c["tier"], top, c["cpu"])))
+    if "priorities" in expect:
+        wrong = [r["id"] for r in records if r["tier"] in expect["priorities"] and r.get("priority") is not None
+                 and r["priority"] != expect["priorities"][r["tier"]]]
+        out.append(("policy-priorities", not wrong, "expect=%s wrong=%d%s" % (
+            ",".join("%s:%s" % kv for kv in sorted(expect["priorities"].items())), len(wrong),
+            " first=" + wrong[0] if wrong else "")))
     if expect.get("quota_binds"):
         out.append(("policy-quota-binds", peak["blocked_h"] > 0, "hours_blocked_with_room=%.2f" % peak["blocked_h"]))
     return out
