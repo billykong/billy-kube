@@ -1,0 +1,23 @@
+env date_utc=2026-12-19T06:17:52Z variant=k1-q3-no-kueue git_commit=03dc4b2 git_dirty=0 host=LAPTOP-6L0CUJUJ env_type=wsl2 kernel=5.15.167.4-microsoft-standard-WSL2 node_kernel=5.15.167.4-microsoft-standard-WSL2 cpu_model="AMD Ryzen 5 5600H with Radeon Graphics" cpus=8 smt=1 governor=unknown turbo=unknown host_hugepages_2m=0 kind=v0.33.0 context=kind-billy-kube-grid k8s=v1.37.0 cni=kindnet unknown
+run config=no-kueue trace=q3 seed=3 digest=b61db55435fd jobs=1730 time_scale=60 load_equities=1.1200 load_futures=0.6404 load_options=1.4912
+check name=observation-complete result=pass
+check name=all-jobs-finished result=pass finished=1730/1730
+check name=submitted-on-time result=pass max_lag_s=0.0 limit=2
+check name=clock-steady result=fail steps=25 largest_s=1.35 limit=1.0
+check name=grid-keeps-up result=pass overhead_p50_s=0.0 overhead_p99_s=0.0 limit=4
+check name=within-capacity result=fail peak_cpu=6464 peak_cpu_by_timestamps=6464 capacity=6400 over_capacity_s=inf limit=0.1
+check name=policy-unchanged-during-run result=pass
+check name=policy-no-kueue result=pass workloads=0
+check name=policy-evictions result=pass expect=none evictions=0 reasons=none
+check name=kueue-config-unchanged result=pass settings=none restarted=no
+metric name=queue_wait_h team=equities tier=research n=120 p50=0.1833 p99=2.1667 max=3.6833
+metric name=delay_h team=equities tier=research n=120 p50=0.1833 p99=2.1667 max=3.6833
+metric name=queue_wait_h team=futures tier=research n=15 p50=0.3833 p99=2.5000 max=2.5000
+metric name=delay_h team=futures tier=research n=15 p50=0.3833 p99=2.5000 max=2.5000
+metric name=queue_wait_h team=options tier=research n=1389 p50=0.0167 p99=1.9833 max=2.9333
+metric name=delay_h team=options tier=research n=1389 p50=0.0167 p99=1.9833 max=2.9333
+metric name=share team=equities of_entitlement=0.9947 entitlement_met=0.9484 entitlement_met_worst_window=0.8399
+metric name=share team=futures of_entitlement=0.5152 entitlement_met=0.9431 entitlement_met_worst_window=0.7926
+metric name=share team=options of_entitlement=1.4754 entitlement_met=1.0000 entitlement_met_worst_window=1.0000
+metric name=grid utilisation=0.9951 jain_window_h=1.0000 jain_p50=0.9988 jain_min=0.9891 thrown_away_cpu_h=0.0000 evictions=0 reserved_idle_cpu_h=0.0000 partial_held_cpu_h=9094.9333 jobs_completed=1497
+summary result=fail

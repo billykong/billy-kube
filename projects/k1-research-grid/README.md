@@ -4,7 +4,7 @@ Share one batch grid between research teams so that idle capacity gets used, urg
 
 Requirements and status: [docs/prd/projects/k1-research-compute-grid.md](../../docs/prd/projects/k1-research-compute-grid.md).
 
-**Status:** milestones 1 (grid and queues) and 2 (measurement harness) are built. From M3, the configurations for Q1 (reclaim) and Q2 (priority, preemption and a reserved slice) are built and compared, each on one trace shape. Next are Q3's fair-sharing configurations, then the M4 sweeps, which say where each answer flips.
+**Status:** milestones 1 (grid and queues), 2 (measurement harness) and 3 (configurations under test) are built. Q1 (reclaim), Q2 (priority, preemption and a reserved slice) and Q3 (fair sharing, admission fair sharing and no Kueue) are compared, each on one trace shape. Next are the M4 sweeps, which say where each answer flips.
 
 ## Questions
 
@@ -12,7 +12,43 @@ The PRD has the full questions, with predictions written before any run. In shor
 
 1. **Q1:** should teams lend idle quota to each other? Strict quotas, borrowing and borrowing with reclaim compared below on one trace shape; the sweep (M4) is still to come.
 2. **Q2:** what does urgent work cost, and who should pay for it? Baseline, priority, preemption and a reserved slice compared below on one trace shape; the sweep (M4) is still to come.
-3. **Q3:** does fair sharing stop the loudest team from winning? Not started.
+3. **Q3:** does fair sharing stop the loudest team from winning? No Kueue, strict quotas, reclaim, fair sharing and admission fair sharing compared below on one trace shape; the sweep (M4) is still to come.
+
+## Q3: does fair sharing stop the loudest team?
+
+**Any Kueue configuration stops the loud team from crowding out the quiet one; without Kueue it does. Plain fair sharing was the fairest, and admission fair sharing was worse than it, not better.** Admission fair sharing kept small jobs moving but left equities' 16-node jobs waiting up to 6 hours, because its shared queue never preempts and 16 nodes rarely came free at once.
+
+Options is the loud team: 1-2 node jobs of about 20 minutes, at 1.5 times its quota, about 200 an hour. Futures is the quiet team: a few 4-8 node jobs of about 3 hours, at 0.9 of its quota. Equities is as in Q1, at 1.2 times its quota. Demand is about 7,700 CPU against 6,400, so the grid is full all day (`harness/traces/q3.json`). Cells are the median of three seeds (min to max), over the 7 trace hours after warm-up. "Of what it asked" is the share of each team's demand, up to its quota, that it got; the worst hour is the lowest such hourly figure.
+
+| | No Kueue | Strict | Reclaim | Fair sharing | Admission fair sharing |
+| --- | --- | --- | --- | --- | --- |
+| What changes | default scheduler, pods placed as they come | each team held to its quota | borrowing, lenders take quota back by preemption | reclaim plus Kueue's `fairSharing` | one shared ClusterQueue, admission ordered by decayed usage; no preemption |
+| Options (loud), share of its quota | 143% (132 to 147) | 97% | 122% (116 to 144) | 120% (116 to 137) | 127% (115 to 153) |
+| Futures (quiet), of what it asked | 85% (74 to 98) | 99% | 99% | 99.5% | 99% |
+| Futures, worst hour | 67% (64 to 88) | 98% | 98% | 99% | 98% |
+| Equities, of what it asked | 96% | 97% | 98% | 99% | 93% (90 to 95) |
+| Equities, worst hour | 90% (83 to 92) | 94% | 94% | 98% | 79% (77 to 90) |
+| Jain's index, worst hour | 0.970 | 0.999 | 0.999 | 1.000 | 0.989 |
+| p99 wait: options / futures / equities | 4.1 / 4.9 / 4.5 h | 4.8 / 0.3 / 3.7 h | 2.1 / 0.2 / 2.1 h | 2.2 / 0.03 / 2.3 h | 1.9 / 0.2 / 4.1 h |
+| Grid utilisation | 99% | 89% (80 to 89) | 98% | 98% | 98% |
+| Cost | 10,098 CPU-hours (5,219 to 13,561) of pods run before the rest of their job | none | 160 CPU-hours thrown away (77 to 185), 99 evictions | 393 thrown away (373 to 409), 212 evictions | none |
+
+| Prediction | Result |
+| --- | --- |
+| With no Kueue, the loud team's share follows its submission rate | **Right.** Options submitted 1.5 times its quota and got 1.43 times it. Futures got 85% of what it asked for, and only 67% in its worst hour; its p99 wait was 4.9 h against 0.3 h with strict quotas |
+| Fair sharing holds shares close to entitlement at any moment but under-serves the team with long jobs | **Half wrong.** Fair sharing did hold everyone close: the best worst hour of any Kueue configuration for all three teams. But it didn't under-serve futures, whose 3-hour jobs got 99.5% of what they asked for. Futures asks for less than its quota, so it was seldom over its share, and its jobs were seldom the ones evicted: 24 of 681 evictions over the three seeds, against 506 for options |
+| Admission fair sharing corrects that over a window of hours | **Nothing to correct, and it did worse.** Futures fared the same under it. Equities did worse than under any other Kueue configuration (93% of what it asked, 79% in its worst hour) |
+| Would surprise us: plain fair sharing being as good as admission fair sharing | **It happened, and more:** plain fair sharing was better. On this trace the more complex mechanism isn't worth running. The sweep (M4) over futures' job length and options' rate is where that could change |
+
+**Admission fair sharing changes two things at once**, and the result can't separate them. Kueue applies it only between LocalQueues of one ClusterQueue, so the three teams share one queue for the whole grid, with no per-team quota and no preemption. The order of admission is all it has. Small jobs did very well under it: equities' 1-4 node jobs waited at most 9 minutes. But its 16-node jobs waited a median 2.6 hours, up to 6.1, against 0.6 hours under fair sharing. Kueue's default queueing (`BestEffortFIFO`) lets a job that fits go ahead of one that doesn't, and in a full grid of 1-2 node jobs, 16 nodes rarely come free at once. Fair sharing gets those jobs in by preempting.
+
+**What it costs.** Reclaim and fair sharing both buy their fairness with preemption: fair sharing evicted twice as often as reclaim (212 against 99) and threw away 393 CPU-hours, 0.9% of what the grid ran. Without Kueue nothing is thrown away, but pods of multi-node jobs run while the rest of their job waits: 10,098 CPU-hours, about a fifth of the grid's. KWOK runs each such pod for the job's full run time, as if it could work alone. A real multi-node job would idle those nodes instead, so the no-Kueue figures for jobs completed and utilisation flatter it.
+
+**What each run proves** (`checks.py`). A no-Kueue run must create no Workload at all. A fair-sharing run must see Kueue report a weighted share for the ClusterQueues, and its evictions must be fair-sharing or reclaim evictions. In an admission fair-sharing run, each team's LocalQueue must report consumed usage, and the live Kueue configuration must be the one asked for, with the controller not restarted during the run. Kueue's configuration is global, so the harness rewrites it and restarts Kueue between configurations.
+
+**What this doesn't show.** One trace shape, with futures asking for less than its quota. A quiet team that asks for more than its quota, with longer jobs, is the case the prediction was about; that is the M4 sweep. Weights are 1 per team for fair sharing and 1.2, 1, 1 for admission fair sharing, by quota.
+
+The runs are in `results/m3-q3/`: seven from commit `1da2f03`, four from `03dc4b2` and four from `98696c7`. The two later commits changed only the checks and the pod watch (see "Findings so far"). The 18 runs left out are kept there: three failed because the laptop slept mid-run, ten because the wall clock stepped by more than a second, and five on checks fixed since. no-kueue seed 2's saved `partial_held_cpu_h` (26,371) predates a fix to that metric; recomputed it is 13,561, the figure used above.
 
 ## Q2: what urgent work costs
 
@@ -143,7 +179,7 @@ make k1-compare   # medians, spread and per-seed differences as a table
 make k1-down
 ```
 
-`make k1-run` takes `K1_TRACE`, `K1_CONFIGS`, `K1_SEEDS` and `K1_RESULTS` (defaults `q1`, `strict,borrow,reclaim`, `1,2,3` and `m3`; `make k1-compare` reads the same folder). For Q2: `make k1-run K1_TRACE=q2 K1_CONFIGS=baseline,priority,preempt,slice K1_RESULTS=m3-q2`. It deletes all Jobs in the team namespaces first. Don't run `k1-verify` at the same time.
+`make k1-run` takes `K1_TRACE`, `K1_CONFIGS`, `K1_SEEDS` and `K1_RESULTS` (defaults `q1`, `strict,borrow,reclaim`, `1,2,3` and `m3`; `make k1-compare` reads the same folder). For Q2: `make k1-run K1_TRACE=q2 K1_CONFIGS=baseline,priority,preempt,slice K1_RESULTS=m3-q2`. For Q3: `make k1-run K1_TRACE=q3 K1_CONFIGS=no-kueue,strict,reclaim,fairshare,afs K1_RESULTS=m3-q3` (about 20 min per run). It deletes all Jobs in the team namespaces first. Don't run `k1-verify` at the same time.
 
 `K1_CPU_NODES` and `K1_GPU_NODES` resize the simulated grid (`make k1-nodes`); the quotas assume the defaults. `K1_CLUSTER` changes the cluster name. The scripts use a kubeconfig holding only the grid cluster, so they can't act on another cluster by accident.
 
@@ -207,6 +243,12 @@ To try the `Warn` case yourself, patch the binding to `Warn`, then put it back w
 - **Compare Kueue's figures per ClusterQueue, never summed per team.** Each ClusterQueue's status is written on its own and can be stale on its own, so the sum of a team's two queues (research and the urgent slice) showed totals that were never true. A slice trial failed the books check by 14.8 s for that reason alone.
 - **Kueue may apply near-simultaneous changes in the other order.** When one job finished and another was admitted 0.002-0.05 s apart, Kueue's figure sometimes showed the second change without the first: a total that only exists in its order. Three Q2 runs failed the books check by 8-23 s on that, although nothing was wrong. The check now treats changes within 0.1 s of each other as one moment, in any order, and still catches the simulated bugs above.
 - **Server-side apply keeps a field that `kubectl patch` set.** Re-applying the ClusterQueue manifest didn't remove a preemption setting a previous configuration had patched in, so the manifest now writes out the preemption defaults explicitly.
+- **Judge capacity by the watch's order, not by timestamps.** Kueue may stamp an admission a second before the finish that freed room for it, although the finish reached the API first. By timestamps, Q3 runs looked up to 288 CPU over the grid. The watch delivers changes in the order the API stored them, so the capacity and borrowing checks now add up the Workloads in that order.
+- **Under preemption Kueue admits before the victims' quota shows as released.** It admits the preempting job once its victims are evicted; their quota is released when their pods stop, up to 0.24 s later in Q3. Their pods hold their nodes until then, so pods never outnumber nodes. The capacity check allows a stretch over capacity of up to 2 s only when a Workload was evicted just before or during it.
+- **KWOK sometimes writes a second, later finish time to a pod that has already completed.** Without Kueue, the harness times jobs from their pods, and three pods looked as if they had run for twice their run time, on nodes the scheduler had already given to other pods. The pod watch keeps a pod's first finish and records any later one (`pod_end_rewrites`); one of the four no-Kueue runs since had one.
+- **Kueue reports admission fair-sharing usage in nano-units** (`"4362310002n"`), which the quantity parser didn't handle; the first trial's LocalQueue watch died on it.
+- **Jobs outside Kueue need the KWOK toleration themselves.** Kueue's flavor adds it on admission, so the first no-Kueue trial's pods sat unscheduled.
+- **A busy laptop steps its clock more.** Q3's runs saw 20-30 clock steps each. In one batch of eight, the largest step in every run was 1.3-2 s and all eight failed `clock-steady`; two other kind clusters, which start on boot, were probably running. With them stopped, steps stayed under 1 s, often none. The laptop sleeping mid-run voided three more runs.
 - **KWOK nodes need an address the cluster can route to.** By default they got KWOK's own pod IP, and after a restart kindnet crashed on it and took the pod network down. `scripts/nodes.sh` gives them the Docker network's gateway instead.
 
 ## Caveats
@@ -215,6 +257,7 @@ To try the `Warn` case yourself, patch the binding to `Warn`, then put it back w
 
 - KWOK pods use no CPU or memory. Queue wait, fairness and utilisation are logical measures that depend on the policies and the trace, not on the host. Control-plane throughput does depend on the host, and belongs to K1a.
 - The pod guard trusts the Job controller's identity (`system:serviceaccount:kube-system:job-controller`). JobSet and other integrations (M3) will need their controllers added.
+- Without Kueue, KWOK runs each pod of a multi-node job for the job's full run time as soon as it is placed, as if it could work without the rest. A real job would wait, holding its nodes idle, so the no-Kueue configuration looks better than it would be.
 - When `sim-cpu` is full, a CPU-only job can spill onto `sim-gpu` nodes (Kueue tries the next flavor). The harness pins its jobs to CPU nodes so that this can't happen in a measured run.
 
 ## Pinned versions

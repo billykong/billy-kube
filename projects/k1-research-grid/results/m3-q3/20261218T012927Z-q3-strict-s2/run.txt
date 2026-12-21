@@ -1,0 +1,14 @@
+env date_utc=2026-12-18T01:29:28Z variant=k1-q3-strict git_commit=1da2f03 git_dirty=0 host=LAPTOP-6L0CUJUJ env_type=wsl2 kernel=5.15.167.4-microsoft-standard-WSL2 node_kernel=5.15.167.4-microsoft-standard-WSL2 cpu_model="AMD Ryzen 5 5600H with Radeon Graphics" cpus=8 smt=1 governor=unknown turbo=unknown host_hugepages_2m=0 kind=v0.33.0 context=kind-billy-kube-grid k8s=v1.37.0 cni=kindnet unknown
+run config=strict trace=q3 seed=2 digest=fc3975ab280f jobs=1793 time_scale=60 load_equities=1.2621 load_futures=0.9732 load_options=1.5557
+check name=observation-complete result=pass
+check name=all-jobs-finished result=fail finished=1691/1793
+check name=submitted-on-time result=fail max_lag_s=13.8 limit=2
+check name=clock-steady result=fail steps=29 largest_s=27164.16 limit=1.0
+check name=grid-keeps-up result=fail overhead_p50_s=1.0 overhead_p99_s=27555.0 limit=4
+check name=within-capacity result=pass peak_cpu=6304 peak_cpu_by_timestamps=6528 capacity=6400
+check name=policy-unchanged-during-run result=pass
+check name=policy-borrowing result=fail expect=none peak_over_quota_cpu=208 kueue_reported_cpu=0 kueue_figure_off_by_s=0.36 limit=2.0 queue=equities at_s=195.2 cpu=1792
+check name=policy-evictions result=fail expect=none evictions=3 reasons=PodsReadyTimeout
+check name=policy-quota-binds result=pass hours_blocked_with_room=468.77
+check name=kueue-config-unchanged result=pass settings=none restarted=no
+summary result=fail

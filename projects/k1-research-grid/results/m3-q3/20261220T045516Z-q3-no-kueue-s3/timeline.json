@@ -1,0 +1,1 @@
+{"usage": {}, "kueue_usage": {"equities": [[-2.857, 0.0]], "futures": [[-2.857, 0.0]], "options": [[-2.857, 0.0]]}, "kueue_borrowed": {"equities": [[-2.857, 0.0]], "futures": [[-2.857, 0.0]], "options": [[-2.857, 0.0]]}, "clock_steps": [], "workloads": 0, "fair_share": {}, "afs_consumed": {}, "pod_end_rewrites": []}
