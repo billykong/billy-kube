@@ -11,6 +11,8 @@ team's entitlement. The arrival rate is derived from it, so sweeping the run
 time changes job length without also changing how busy the grid is.
 `rate_factor` multiplies the arrival rate on top: 10 is a "loud" team sending
 10x the jobs, and so 10x the load.
+`window_hours` [start, end] makes a stream submit only between those hours, for
+example a rush before the open; its load is then the load inside the window.
 
 Usage: tracegen.py <params.json> <seed>      (prints the trace as JSON lines)
 """
@@ -71,7 +73,9 @@ def generate(params, seed):
         rate = jobs_per_hour(stream, params["entitlement_cpu"][stream["team"]]) / duty
         sizes, weights = zip(*stream["nodes"])
         n = 0
+        opens, closes = stream.get("window_hours", (0.0, params["hours"]))
         for start, end in on_phases(burst, params["hours"], arrivals):
+            start, end = max(start, opens), min(end, closes)
             t = start + arrivals.expovariate(rate)
             while t < end:
                 minutes = clipped_runtime(stream["runtime_minutes"], shapes.gauss(0, 1))

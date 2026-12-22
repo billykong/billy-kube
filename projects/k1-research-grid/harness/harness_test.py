@@ -55,6 +55,17 @@ class WaitTest(unittest.TestCase):
         got = dict((m, kv) for m, kv in metrics.summarise(records, params) if m == "queue_wait_h")
         self.assertEqual((got["queue_wait_h"]["n"], got["queue_wait_h"]["max"]), (1, 7))
 
+    def test_mean_wait_and_kept_waiting_are_per_tier(self):
+        # Rush jobs wait 0, 0.1 (exactly the limit: not kept waiting), 0.5 and
+        # 1 h. The research job's 9 h must not leak into their figures.
+        params = {"warmup_hours": 0, "hours": 20, "entitlement_cpu": ENT}
+        records = [dict(job("r%d" % i, "a", 1, 0, (w, w + 1)), tier="rush") for i, w in enumerate((0, 0.1, 0.5, 1))]
+        records.append(dict(job("other", "a", 1, 0, (9, 10)), tier="research"))
+        got = {kv["tier"]: kv for m, kv in metrics.summarise(records, params) if m == "queue_wait_h"}
+        self.assertAlmostEqual(got["rush"]["mean"], 0.4)
+        self.assertEqual(got["rush"]["kept_waiting"], 0.5)
+        self.assertEqual((got["research"]["mean"], got["research"]["kept_waiting"]), (9, 1))
+
 
 class UsageTest(unittest.TestCase):
     def test_utilisation_weights_by_time_and_size_and_clips(self):
@@ -725,6 +736,20 @@ class TraceTest(unittest.TestCase):
         before = count()
         p["streams"][0]["rate_factor"] = 10
         self.assertAlmostEqual(count() / before, 10, delta=1)
+
+    def test_window_limits_when_a_stream_submits(self):
+        p = copy.deepcopy(self.params)
+        p["hours"] = 4000
+        p["streams"][0]["window_hours"] = [1000, 3000]
+        jobs = [j for j in tracegen.generate(p, 1) if j["team"] == "equities"]
+        self.assertGreaterEqual(jobs[0]["t"], 1000 * 3600)
+        self.assertLess(jobs[-1]["t"], 3000 * 3600)
+        # The load is the load inside the window: half the hours, half the total.
+        self.assertAlmostEqual(tracegen.offered_load(p, jobs)["equities"], 0.6, delta=0.04)
+        # Bursts outside the window submit nothing.
+        p["streams"][1]["window_hours"] = [1000, 3000]
+        times = [j["t"] / 3600 for j in tracegen.generate(p, 1) if j["team"] == "futures"]
+        self.assertTrue(times and min(times) >= 1000 and max(times) < 3000)
 
     def test_configs_are_consistent(self):
         k1 = HERE.parent
