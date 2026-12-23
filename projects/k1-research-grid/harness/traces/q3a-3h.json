@@ -1,0 +1,92 @@
+{
+  "name": "q3a-3h",
+  "about": "Q3a sweep (M4): Q3's trace, but futures, the quiet team, asks for 1.2 times its quota, with jobs of median 3 hours. 12 trace hours, 2 of warm-up, so that 6-hour jobs reach a steady state. Swept: futures' job length (q3a-1h, q3a-3h, q3a-6h).",
+  "hours": 12,
+  "warmup_hours": 2,
+  "time_scale": 60,
+  "entitlement_cpu": {
+    "equities": 2400,
+    "futures": 2000,
+    "options": 2000
+  },
+  "streams": [
+    {
+      "name": "equities-research",
+      "team": "equities",
+      "tier": "research",
+      "load": 1.2,
+      "nodes": [
+        [
+          1,
+          4
+        ],
+        [
+          2,
+          3
+        ],
+        [
+          4,
+          3
+        ],
+        [
+          8,
+          2
+        ],
+        [
+          16,
+          1
+        ]
+      ],
+      "runtime_minutes": {
+        "median": 60,
+        "sigma": 0.7,
+        "min": 5,
+        "max": 240
+      }
+    },
+    {
+      "name": "futures-long",
+      "team": "futures",
+      "tier": "research",
+      "load": 1.2,
+      "nodes": [
+        [
+          4,
+          1
+        ],
+        [
+          8,
+          1
+        ]
+      ],
+      "runtime_minutes": {
+        "median": 180,
+        "sigma": 0.4,
+        "min": 60,
+        "max": 360
+      }
+    },
+    {
+      "name": "options-loud",
+      "team": "options",
+      "tier": "research",
+      "load": 1.5,
+      "nodes": [
+        [
+          1,
+          3
+        ],
+        [
+          2,
+          1
+        ]
+      ],
+      "runtime_minutes": {
+        "median": 20,
+        "sigma": 0.5,
+        "min": 5,
+        "max": 60
+      }
+    }
+  ]
+}
