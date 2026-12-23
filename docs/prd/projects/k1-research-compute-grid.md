@@ -69,6 +69,7 @@ Each question gives the decision it informs, the configurations compared, the me
   - *Prediction:* fair sharing evicts futures' jobs whenever futures is over its share, and each eviction throws away more as the jobs get longer. So futures gets less of what it asked for under fair sharing as its jobs lengthen, falling below 90% at 6 hours, while reclaim and admission fair sharing (which never evicts) stay above it. Equities and options are unaffected by the sweep.
   - *Would surprise us:* fair sharing still serving futures as well as admission fair sharing at 6 hours. Then the prediction was wrong, not just untested, and the simpler mechanism wins across the sweep.
   - *Answered by:* futures' share of what it asked for, over the run and in its worst hour, its p99 wait and its CPU-hours thrown away, per configuration and length. Each run keeps Q3's checks.
+- **Q3a so far (2026-12-23):** three seeds per configuration and length, 27 passing runs. The prediction was wrong at 1 and 3 hours: fair sharing gave futures 96 and 97% of what it asked for, the same as reclaim. At 6 hours it gave 98%, but there the test was weak: the seeds' actual loads were 1.08, 1.30 and 0.85 times quota, and futures was over its quota for 45, 37 and 0% of the window. Evictions take what a team borrowed, not its quota, so they cost repeated work rather than share. Fair sharing threw away 1.4 to 2 times as much as reclaim. Admission fair sharing served futures as well or slightly better (96-99%) and threw nothing away, but left the loud team at 87-92% of what it was owed. So reclaim alone was enough here. Details in the project README.
 
 ## Model
 
@@ -131,10 +132,10 @@ Each configuration is added when a question needs it, not as a feature in its ow
 
 | ID | Requirement | Priority | Status |
 | --- | --- | --- | --- |
-| K1-32 | Each question's configurations run against the same trace, one change at a time (NFR-13). | Must | **Partial**: strict, borrowing and reclaim for Q1 (`results/m3/`); baseline, priority, preempt and slice for Q2 (`results/m3-q2/`); no Kueue, strict, reclaim, fair sharing and admission fair sharing for Q3 (`results/m3-q3/`) |
-| K1-33 | Each configuration runs 3 or more times with different seeds; results are medians with spread (NFR-11). | Must | **Partial**: 3 seeds each for Q1's three configurations, Q2's four and Q3's five |
-| K1-35 | Each question's swept parameter is run at 3 or more values, so the write-up can say where the answer flips, if it does. | Must | Planned |
-| K1-38 | Each question's result is written next to its prediction, saying whether the prediction held. | Must | **Partial**: Q1, Q2 and Q3, each on one trace shape, in the project README |
+| K1-32 | Each question's configurations run against the same trace, one change at a time (NFR-13). | Must | **Partial**: strict, borrowing and reclaim for Q1 (`results/m3/`); baseline, priority, preempt and slice for Q2 (`results/m3-q2/`); no Kueue, strict, reclaim, fair sharing and admission fair sharing for Q3 (`results/m3-q3/`); reclaim, fair sharing and admission fair sharing for sweep Q3a (`results/m4-q3a-*/`) |
+| K1-33 | Each configuration runs 3 or more times with different seeds; results are medians with spread (NFR-11). | Must | **Partial**: 3 seeds each for Q1's three configurations, Q2's four and Q3's five, and for each of sweep Q3a's nine combinations |
+| K1-35 | Each question's swept parameter is run at 3 or more values, so the write-up can say where the answer flips, if it does. | Must | **Partial**: futures' job length for Q3 (1, 3 and 6 h, `results/m4-q3a-*/`): no flip at 1 and 3 h, weakly tested at 6 h. Still to run: Q3's loud-team rate, Q1 and Q2 |
+| K1-38 | Each question's result is written next to its prediction, saying whether the prediction held. | Must | **Partial**: Q1, Q2 and Q3, each on one trace shape, and sweep Q3a, in the project README |
 
 ### M5. Real workload
 

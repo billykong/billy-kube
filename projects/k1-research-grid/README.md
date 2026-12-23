@@ -4,7 +4,7 @@ Share one batch grid between research teams so that idle capacity gets used, urg
 
 Requirements and status: [docs/prd/projects/k1-research-compute-grid.md](../../docs/prd/projects/k1-research-compute-grid.md).
 
-**Status:** milestones 1 (grid and queues), 2 (measurement harness) and 3 (configurations under test) are built. Q1 (reclaim), Q2 (priority, preemption and a reserved slice) and Q3 (fair sharing, admission fair sharing and no Kueue) are compared, each on one trace shape. Next are the M4 sweeps, which say where each answer flips.
+**Status:** milestones 1 (grid and queues), 2 (measurement harness) and 3 (configurations under test) are built. Q1 (reclaim), Q2 (priority, preemption and a reserved slice) and Q3 (fair sharing, admission fair sharing and no Kueue) are compared, each on one trace shape. The M4 sweeps, which say where each answer flips, have started: Q3's quiet-team job length (Q3a) is done.
 
 ## Questions
 
@@ -12,7 +12,7 @@ The PRD has the full questions, with predictions written before any run. In shor
 
 1. **Q1:** should teams lend idle quota to each other? Strict quotas, borrowing and borrowing with reclaim compared below on one trace shape; the sweep (M4) is still to come.
 2. **Q2:** what does urgent work cost, and who should pay for it? Baseline, priority, preemption and a reserved slice compared below on one trace shape; the sweep (M4) is still to come.
-3. **Q3:** does fair sharing stop the loudest team from winning? No Kueue, strict quotas, reclaim, fair sharing and admission fair sharing compared below on one trace shape; the sweep (M4) is still to come.
+3. **Q3:** does fair sharing stop the loudest team from winning? No Kueue, strict quotas, reclaim, fair sharing and admission fair sharing compared below on one trace shape, then with the quiet team over its quota at three job lengths (Q3a); the loud team's rate (Q3b) is still to come.
 
 ## Q3: does fair sharing stop the loudest team?
 
@@ -46,9 +46,55 @@ Options is the loud team: 1-2 node jobs of about 20 minutes, at 1.5 times its qu
 
 **What each run proves** (`checks.py`). A no-Kueue run must create no Workload at all. A fair-sharing run must see Kueue report a weighted share for the ClusterQueues, and its evictions must be fair-sharing or reclaim evictions. In an admission fair-sharing run, each team's LocalQueue must report consumed usage, and the live Kueue configuration must be the one asked for, with the controller not restarted during the run. Kueue's configuration is global, so the harness rewrites it and restarts Kueue between configurations.
 
-**What this doesn't show.** One trace shape, with futures asking for less than its quota. A quiet team that asks for more than its quota, with longer jobs, is the case the prediction was about; that is the M4 sweep. Weights are 1 per team for fair sharing and 1.2, 1, 1 for admission fair sharing, by quota.
+**What this doesn't show.** One trace shape, with futures asking for less than its quota. A quiet team that asks for more than its quota, with longer jobs, is the case the prediction was about; that is sweep Q3a, below. Weights are 1 per team for fair sharing and 1.2, 1, 1 for admission fair sharing, by quota.
 
 The runs are in `results/m3-q3/`: seven from commit `1da2f03`, four from `03dc4b2` and four from `98696c7`. The two later commits changed only the checks and the pod watch (see "Findings so far"). The 18 runs left out are kept there: three failed because the laptop slept mid-run, ten because the wall clock stepped by more than a second, and five on checks fixed since. no-kueue seed 2's saved `partial_held_cpu_h` (26,371) predates a fix to that metric; recomputed it is 13,561, the figure used above.
+
+### Sweep Q3a: the quiet team asks for more than its quota
+
+**Fair sharing did not under-serve the team with long jobs, at any job length. It served futures as well as plain reclaim did, and threw away 1.4 to 2 times as much work.** The prediction was wrong at 1 and 3 hours. At 6 hours the result points the same way, but the test was weak: futures was over its quota for less than half the window, and in one seed never.
+
+The trace is Q3's with futures aimed at 1.2 times its quota and its job length swept (`harness/traces/q3a-*.json`), over 10 trace hours after warm-up. Cells are the median of three seeds (min to max where it matters).
+
+| Futures' jobs | | Reclaim | Fair sharing | Admission fair sharing |
+| --- | --- | --- | --- | --- |
+| 1 h | Futures, of what it asked | 96% | 96% | 96% (93 to 97) |
+| | Options / equities, of what they asked | 99 / 97% | 99 / 97% | 87 / 96% |
+| | Worst hour: futures / options / equities | 93 / 98 / 93% | 93 / 99 / 94% | 90 / 65 / 81% |
+| | Futures' p99 wait | 2.7 h | 2.7 h | 1.6 h |
+| | Thrown away, CPU-hours | 324 (279 to 396) | 632 (593 to 757) | none |
+| 3 h | Futures, of what it asked | 97% | 97% | 99% |
+| | Options / equities, of what they asked | 99 / 97% | 99.5 / 98% | 87 / 94% |
+| | Worst hour: futures / options / equities | 93 / 98 / 92% | 93 / 99 / 95% | 95 / 66 / 79% |
+| | Futures' p99 wait | 3.0 h | 3.3 h | 1.6 h |
+| | Thrown away, CPU-hours | 363 (266 to 378) | 515 (507 to 611) | none |
+| 6 h | Futures, of what it asked | 98% | 98% | 99% |
+| | Options / equities, of what they asked | 99.5 / 98% | 99.7 / 98% | 92 / 91% |
+| | Worst hour: futures / options / equities | 96 / 99 / 95% | 96 / 99 / 95% | 96 / 74 / 65% |
+| | Futures' p99 wait | 2.4 h | 2.6 h | 0.3 h (0.1 to 2.5) |
+| | Thrown away, CPU-hours | 213 (165 to 249) | 419 (379 to 667) | none |
+
+Futures has 13 to 124 jobs in the window, so its p99 is in effect its one or two longest waits.
+
+| Prediction | Result |
+| --- | --- |
+| Under fair sharing futures gets less of what it asked for as its jobs lengthen, falling below 90% at 6 hours | **Wrong at 1 and 3 hours, weakly tested at 6.** The figure was 96, 97 and 98%. Counting only the time futures was over its quota, it was 95, 96 and 96%, the last from two seeds |
+| Reclaim and admission fair sharing stay above 90% | **Right.** 96-98% and 96-99% |
+| Equities and options are unaffected by the sweep | **Right with reclaim and fair sharing**, within a point. Under admission fair sharing equities fell from 96 to 91% and options moved from 87 to 92% |
+| Would surprise us: fair sharing serving futures as well as admission fair sharing at 6 hours | **Nearly happened.** 98.4 against 99.1%. While futures was over its quota, 96 against 99.5% (two seeds), so admission fair sharing did serve it a little better |
+
+**Why the prediction failed.** Futures was evicted, as expected: under fair sharing 45 to 81 times a run at 1 hour, and up to 29 at 6 hours. But a team over its quota loses what it borrowed, not its quota, so what it is owed hardly moves. The price is work run twice. "Of what it asked" counts evicted work as received; subtracting futures' own thrown-away work, a check added after seeing the results, gives 94, 96 and 97% under fair sharing and 95, 96 and 98% under reclaim. Still above 90%.
+
+**Admission fair sharing moves the shortage onto the other teams.** It throws nothing away and serves futures best at 3 and 6 hours, but options, the loud team, got 87-92% of what it was owed and as little as 45% in its worst hour. Its one shared queue has no quota to protect a team and never evicts.
+
+**What this means.** With all three teams asking for about their quota or more, reclaim alone was enough: fair sharing gave the same shares for more thrown-away work. Fair sharing's advantage in Q3, where futures was under its quota, was small too.
+
+**What this doesn't show.**
+
+- *6-hour jobs, properly.* A seed has only about 25 futures jobs, so the load it gets varies: 1.08, 1.30 and 0.85 times quota for the three seeds, not 1.2. Futures wanted more than its quota for 45, 37 and 0% of the window, against 66-98% at 1 hour and 46-83% at 3 hours (fair-sharing runs). A longer trace, or one whose load is fixed per seed, would settle it.
+- *Job length alone.* Because the load and the time over quota change along with it, differences between the lengths aren't the effect of length only. Comparisons between configurations at one length are sound: they use the same jobs.
+
+The runs are in `results/m4-q3a-{1h,3h,6h}/`, all from commit `dd57ac0`: 27 that passed and 11 that failed and were rerun, which are kept there. Nine failed `clock-steady` (cause and fix under "Findings so far"). One reclaim run showed 6,528 CPU admitted against 6,400 for 2.2 s, and one fair-sharing run had a Kueue figure 4.0 s out of date against a limit of 2 s. The cause of those two wasn't found; both reruns passed. In all 11, futures' share is within 1.5 points of the rerun's. The over-quota figures come from `python3 harness/over_quota.py futures results/m4-q3a-*`.
 
 ## Q2: what urgent work costs
 
@@ -237,7 +283,7 @@ To try the `Warn` case yourself, patch the binding to `Warn`, then put it back w
 - **The controller manager's default limit of 20 API calls a second slows a simulated grid.** It makes a call for every finished pod, so jobs finishing together ran up to 7 s long. `cluster/kind/grid.yaml` raises the limit to 300, which brought the p99 down to 2 s. This fix is what made the M2 reruns pass.
 - **Kueue gives quota back pod by pod.** When a pod completes, its quota can go to the next job seconds before its own job is marked Finished (`reclaimablePods` in the Workload's status). With the controller manager throttled, a job's pods finished over several seconds, so this happened often. Counting quota as held until Finished made strict runs look up to 432 CPU over quota, and failed the first batch of runs. *Correction (2026-12-13):* M2 said counting these releases fixed that. In fact, once the limit was raised, a job's pods finished in the same second and Kueue stopped releasing early: none of the runs since has recorded an early release. The harness still accounts for them, but only its unit tests exercise that code.
 - **Kueue's ClusterQueue status can be stale for seconds.** It's written a little after the Workloads change, and one write can land after a newer one. Once, Kueue showed the right figure, replaced it 0.08 s later with an older one, and kept that for 8.6 s, until the next change. Compare it with the Workloads allowing for that, or read it after things settle.
-- **WSL2 steps its clock back** by about 0.7 s every 32 s after a few hours' uptime. API timestamps then make jobs look submitted up to 2 s early. Time anything that matters with a monotonic clock.
+- **WSL2 steps its clock back** by about 0.7 s every 32 s after a few hours' uptime. API timestamps then make jobs look submitted up to 2 s early. Time anything that matters with a monotonic clock. *Cause and fix (2026-12-22):* Ubuntu's `systemd-timesyncd` was stepping the clock back while something else, almost certainly WSL's own sync with Windows, pulled it forward. The steps grew to 1.8 s and failed nine Q3a runs. With `sudo systemctl disable --now systemd-timesyncd` the steps stopped, and the 12 runs after it all passed.
 - **Whether reclaim evicts anything depends on the trace.** M3's first check required every reclaim run to evict something, and seed 2 failed it although Kueue did the right thing. Check the policy's promise instead: owed jobs start on time. That check fails borrowing without reclaim on seeds 1 and 3, and passes all reclaim runs.
 - **Runs right after a reboot can fall behind.** Two reclaim runs had a burst of 6-8 jobs each finishing 4-7 s late, and failed the grid-keeps-up check. One started 3 minutes after the machine booted. Reruns on a settled machine passed, so `make k1-run` should wait a few minutes after boot. The cause of the other burst wasn't found.
 - **Compare Kueue's figures per ClusterQueue, never summed per team.** Each ClusterQueue's status is written on its own and can be stale on its own, so the sum of a team's two queues (research and the urgent slice) showed totals that were never true. A slice trial failed the books check by 14.8 s for that reason alone.
