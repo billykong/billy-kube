@@ -13,6 +13,7 @@ import checks
 import compare
 import metrics
 import observe
+import over_quota
 import tracegen
 
 HERE = Path(__file__).parent
@@ -186,6 +187,28 @@ def workload(**conds):
     """A Workload version; each condition is (status, HH:MM:SS)."""
     return {"status": {"conditions": [
         {"type": k, "status": s, "lastTransitionTime": "2026-01-01T%sZ" % t} for k, (s, t) in conds.items()]}}
+
+
+class OverQuotaTest(unittest.TestCase):
+    def test_splits_the_window_and_subtracts_thrown_away_work(self):
+        # Quota 64 CPU, window 4 h. Demand is 128 CPU for 2 h, then 32 for 2 h:
+        # owed 2 x 64 + 2 x 32 = 192 CPU-h. b's first hour is thrown away.
+        records = [
+            job("a", "futures", 1, 0, (0, 4)),
+            job("b", "futures", 3, 0, (0, 1, "evicted"), (1, 2)),
+        ]
+        got = over_quota.over_quota(records, "futures", 64, 0, 4 * H)
+        self.assertAlmostEqual(got["over_quota"], 0.5)
+        self.assertAlmostEqual(got["met"], 1.0)
+        self.assertAlmostEqual(got["met_while_over"], 1.0)
+        self.assertAlmostEqual(got["thrown_away_cpu_h"], 96)
+        self.assertAlmostEqual(got["met_less_thrown_away"], 1 - 96 / 192)
+
+    def test_a_team_never_over_quota_has_no_figure_for_it(self):
+        records = [job("a", "futures", 1, 0, (0, 1))]
+        got = over_quota.over_quota(records, "futures", 64, 0, H)
+        self.assertEqual(got["over_quota"], 0)
+        self.assertIsNone(got["met_while_over"])
 
 
 class ObserveTest(unittest.TestCase):
