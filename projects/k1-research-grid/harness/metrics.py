@@ -14,6 +14,9 @@ from tracegen import CPU_PER_NODE
 
 # Real seconds after an eviction within which a start counts as a reclaim.
 RECLAIM_WINDOW_S = 2
+# Trace hours after which a job counts as kept waiting: 6 trace minutes, well
+# above the 1-2 that whole-second timestamps can add at 60x.
+KEPT_WAITING_H = 0.1
 
 
 def cpu(record):
@@ -220,7 +223,11 @@ def summarise(records, params, window_h=1.0, reserved=None):
         for tier in sorted({r["tier"] for r in counted if r["team"] == team}):
             group = [r for r in counted if r["team"] == team and r["tier"] == tier]
             for name, value in (("queue_wait_h", wait_h), ("delay_h", delay_h)):
-                out.append((name, dict(team=team, tier=tier, **spread([value(r) for r in group]))))
+                values = [value(r) for r in group]
+                extra = {"mean": sum(values) / len(values),
+                         "kept_waiting": sum(v > KEPT_WAITING_H for v in values) / len(values)}
+                out.append((name, dict(team=team, tier=tier, **spread(values),
+                                       **(extra if name == "queue_wait_h" else {}))))
     reclaims = reclaim_waits(counted, RECLAIM_WINDOW_S * params.get("time_scale", 60))
     for team in entitlements:
         if team in reclaims:

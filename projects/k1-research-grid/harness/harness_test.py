@@ -14,6 +14,7 @@ import compare
 import metrics
 import observe
 import over_quota
+import rush
 import tracegen
 
 HERE = Path(__file__).parent
@@ -55,6 +56,17 @@ class WaitTest(unittest.TestCase):
                    job("late", "a", 1, 3, (10, 11))]       # started after the window: still counted
         got = dict((m, kv) for m, kv in metrics.summarise(records, params) if m == "queue_wait_h")
         self.assertEqual((got["queue_wait_h"]["n"], got["queue_wait_h"]["max"]), (1, 7))
+
+    def test_mean_wait_and_kept_waiting_are_per_tier(self):
+        # Rush jobs wait 0, 0.1 (exactly the limit: not kept waiting), 0.5 and
+        # 1 h. The research job's 9 h must not leak into their figures.
+        params = {"warmup_hours": 0, "hours": 20, "entitlement_cpu": ENT}
+        records = [dict(job("r%d" % i, "a", 1, 0, (w, w + 1)), tier="rush") for i, w in enumerate((0, 0.1, 0.5, 1))]
+        records.append(dict(job("other", "a", 1, 0, (9, 10)), tier="research"))
+        got = {kv["tier"]: kv for m, kv in metrics.summarise(records, params) if m == "queue_wait_h"}
+        self.assertAlmostEqual(got["rush"]["mean"], 0.4)
+        self.assertEqual(got["rush"]["kept_waiting"], 0.5)
+        self.assertEqual((got["research"]["mean"], got["research"]["kept_waiting"]), (9, 1))
 
 
 class UsageTest(unittest.TestCase):
@@ -198,6 +210,24 @@ class OverQuotaTest(unittest.TestCase):
         got = over_quota.over_quota(records, "futures", 64, 0, H)
         self.assertEqual(got["over_quota"], 0)
         self.assertIsNone(got["met_while_over"])
+
+
+class RushTest(unittest.TestCase):
+    def test_pools_the_teams_and_leaves_out_thrown_away_work(self):
+        # 128 CPU for 4 h. Equities' job loses its first hour (2 nodes, 64 CPU-h).
+        records = [
+            job("e", "equities", 2, 0, (0, 1, "evicted"), (2, 4)),
+            job("f", "futures", 2, 1, (1, 2), tier="rush"),
+            job("o", "options", 2, 1, (2, 3), tier="rush"),
+        ]
+        got = rush.rush(records, 128, 0, 4 * H)
+        self.assertEqual(got["jobs"], 2)
+        self.assertAlmostEqual(got["mean_wait_h"], 0.5)
+        self.assertAlmostEqual(got["kept_waiting"], 0.5)
+        self.assertAlmostEqual(got["max_wait_h"], 1)
+        self.assertAlmostEqual(got["borrower_delay_h"], 2)
+        self.assertAlmostEqual(got["thrown_away_cpu_h"], 64)
+        self.assertAlmostEqual(got["useful_utilisation"], (64 * 3 + 64 * 2 - 64) / (128 * 4))
 
 
 class ObserveTest(unittest.TestCase):
@@ -748,6 +778,20 @@ class TraceTest(unittest.TestCase):
         before = count()
         p["streams"][0]["rate_factor"] = 10
         self.assertAlmostEqual(count() / before, 10, delta=1)
+
+    def test_window_limits_when_a_stream_submits(self):
+        p = copy.deepcopy(self.params)
+        p["hours"] = 4000
+        p["streams"][0]["window_hours"] = [1000, 3000]
+        jobs = [j for j in tracegen.generate(p, 1) if j["team"] == "equities"]
+        self.assertGreaterEqual(jobs[0]["t"], 1000 * 3600)
+        self.assertLess(jobs[-1]["t"], 3000 * 3600)
+        # The load is the load inside the window: half the hours, half the total.
+        self.assertAlmostEqual(tracegen.offered_load(p, jobs)["equities"], 0.6, delta=0.04)
+        # Bursts outside the window submit nothing.
+        p["streams"][1]["window_hours"] = [1000, 3000]
+        times = [j["t"] / 3600 for j in tracegen.generate(p, 1) if j["team"] == "futures"]
+        self.assertTrue(times and min(times) >= 1000 and max(times) < 3000)
 
     def test_configs_are_consistent(self):
         k1 = HERE.parent

@@ -28,6 +28,25 @@ Each question gives the decision it informs, the configurations compared, the me
 - **Would surprise us:** the lender's p99 wait rising noticeably *even with* reclaim; or a small utilisation gain because the teams' idle periods rarely overlap with others' bursts. Either would argue for strict quotas plus a shared backfill pool instead of borrowing.
 - **So far (2026-12-13):** strict against borrowing without reclaim, one trace shape, three seeds. Utilisation rose 9-14%, below the prediction. The lenders' p99 wait didn't grow, so that prediction was wrong for this trace. The grid was seldom full, so the sweep needs a trace with busier lenders as well as longer borrower jobs. Details in the project README.
 - **With reclaim (2026-12-14):** three seeds. Reclaim worked: jobs owed their own quota started within 2 trace minutes instead of up to 12, for 0-17 evictions a run and at most 0.35% of job CPU-hours thrown away. Lender p99 waits matched borrowing without reclaim, already below strict, because their long waits came from their own bursts past quota. The prediction about reclaim is moot on this trace; the borrower-job-length sweep (M4) is where it can matter.
+- **Sweep, with a pre-open rush (decided 2026-12-23, before any rush run):**
+  - *Why:* on Q1's trace the grid was seldom full, so lending could hardly hurt the lenders and reclaim had almost nothing to take back. Here the borrower fills the grid first, and then both lenders want their quota at once.
+  - *Trace* (`harness/traces/q1-rush-*.json`): equities, the borrower, asks for 1.6 times its quota all day. Futures and options, the lenders, ask for 0.2 of theirs, then for 1.5 times it from hour 10 to 12, together. Lenders' jobs have a median of 30 minutes and Q1's sizes. 13 trace hours, 6 of warm-up.
+  - *Swept:* equities' job length, median 1, 3 and 6 hours (from a third of the median up to twice it).
+  - *Rush jobs have their own tier* (`rush`) so that their waits are reported apart. It has no priority.
+  - *Configurations:* strict, borrowing, borrowing with reclaim. 3 lengths x 3 configurations x 3 seeds = 27 runs, about 17-30 minutes each.
+  - *Answered by:* the rush jobs' mean wait and the share of them kept waiting more than 6 trace minutes, compared seed by seed; grid utilisation; equities' mean wait; CPU-hours thrown away. Not the p99: with about 60 rush jobs a team it is the single worst job.
+  - *Prediction,* from a queue model that matched Q1's nine runs (billy-notes, `kubernetes/job-queueing-models.md`), replaying 30 seeds of these traces. Rush figures are for both lenders together:
+
+    | | Strict | Borrowing | Borrowing + reclaim |
+    | --- | --- | --- | --- |
+    | Rush mean wait, equities' jobs 1 h / 3 h / 6 h | 0.28 / 0.28 / 0.28 h | 0.37 / 0.48 / 0.55 h | 0.22 / 0.23 / 0.24 h |
+    | Rush jobs kept waiting, 1 h / 3 h / 6 h | 45 / 45 / 45% | 52 / 65 / 62% | 30 / 31 / 33% |
+    | Grid utilisation, 1 h / 3 h / 6 h | 68 / 68 / 68% | 83 / 82 / 80% | 83 / 81 / 79% |
+    | CPU-hours thrown away, 1 h / 3 h / 6 h | 0 | 0 | 350 / 860 / 1,550 |
+
+    So borrowing alone makes the rush wait longer than strict quotas do, more so as the borrower's jobs lengthen. Reclaim keeps the utilisation and brings the rush back to strict quotas or slightly better, for a cost that grows with job length. Seeds differ more than policies do, and the model expects borrowing and strict to tie on seed 3 at 6 hours.
+  - *Would surprise us:* the rush waiting longer with reclaim than under strict quotas on most seeds; or borrowing alone not hurting the rush at 3 and 6 hours. The first would argue against lending at all, the second for lending without reclaim.
+- **Sweep result (2026-12-24):** 27 passing runs, three seeds per configuration and length. **Lend, with reclaim.** Lending raised utilisation from about 68% to 82%. Alone, it made the rush wait longer than strict quotas in 7 of 9 seed-by-seed pairs; with reclaim the rush waited less than under strict quotas in all 9. Reclaim threw away 529, 964 and 1,460 CPU-hours a run on average for equities' jobs of 1, 3 and 6 hours, against 350, 860 and 1,550 predicted. Neither surprise happened, and the answer didn't flip at any length. One prediction was only partly right: borrowing's harm grew from 1 to 3 hours but not from 3 to 6. Details in the project README.
 
 ### Q2. What does urgent work cost, and who should pay for it?
 
@@ -132,10 +151,10 @@ Each configuration is added when a question needs it, not as a feature in its ow
 
 | ID | Requirement | Priority | Status |
 | --- | --- | --- | --- |
-| K1-32 | Each question's configurations run against the same trace, one change at a time (NFR-13). | Must | **Partial**: strict, borrowing and reclaim for Q1 (`results/m3/`); baseline, priority, preempt and slice for Q2 (`results/m3-q2/`); no Kueue, strict, reclaim, fair sharing and admission fair sharing for Q3 (`results/m3-q3/`); reclaim, fair sharing and admission fair sharing for sweep Q3a (`results/m4-q3a-*/`) |
-| K1-33 | Each configuration runs 3 or more times with different seeds; results are medians with spread (NFR-11). | Must | **Partial**: 3 seeds each for Q1's three configurations, Q2's four and Q3's five, and for each of sweep Q3a's nine combinations |
-| K1-35 | Each question's swept parameter is run at 3 or more values, so the write-up can say where the answer flips, if it does. | Must | **Partial**: futures' job length for Q3 (1, 3 and 6 h, `results/m4-q3a-*/`): no flip at 1 and 3 h, weakly tested at 6 h. Still to run: Q3's loud-team rate, Q1 and Q2 |
-| K1-38 | Each question's result is written next to its prediction, saying whether the prediction held. | Must | **Partial**: Q1, Q2 and Q3, each on one trace shape, and sweep Q3a, in the project README |
+| K1-32 | Each question's configurations run against the same trace, one change at a time (NFR-13). | Must | **Partial**: strict, borrowing and reclaim for Q1 (`results/m3/`); baseline, priority, preempt and slice for Q2 (`results/m3-q2/`); no Kueue, strict, reclaim, fair sharing and admission fair sharing for Q3 (`results/m3-q3/`); reclaim, fair sharing and admission fair sharing for sweep Q3a (`results/m4-q3a-*/`); strict, borrowing and reclaim for Q1's rush sweep (`results/m4-q1-rush-*/`) |
+| K1-33 | Each configuration runs 3 or more times with different seeds; results are medians with spread (NFR-11). | Must | **Partial**: 3 seeds each for Q1's three configurations, Q2's four and Q3's five, and for each of the nine combinations in sweep Q3a and in Q1's rush sweep |
+| K1-35 | Each question's swept parameter is run at 3 or more values, so the write-up can say where the answer flips, if it does. | Must | **Partial**: futures' job length for Q3 (1, 3 and 6 h, `results/m4-q3a-*/`): no flip at 1 and 3 h, weakly tested at 6 h. Q1's borrower job length ahead of a pre-open rush (1, 3 and 6 h, `results/m4-q1-rush-*/`): no flip. Still to run: Q3's loud-team rate and Q2 |
+| K1-38 | Each question's result is written next to its prediction, saying whether the prediction held. | Must | **Partial**: Q1, Q2 and Q3, each on one trace shape, sweep Q3a and Q1's rush sweep, in the project README |
 
 ### M5. Real workload
 
