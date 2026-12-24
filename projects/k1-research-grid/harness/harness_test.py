@@ -919,6 +919,28 @@ def run_file(config, seed, util, result="pass", digest=None, dirty=0):
     ])
 
 
+class SliceConfigTest(unittest.TestCase):
+    def test_every_figure_agrees_on_the_slice_size(self):
+        for cpu in (384, 512, 768):
+            c = json.loads((HERE / ("configs/slice-%d.json" % cpu)).read_text())
+            slice_cpu, slice_memory = (p["value"] for p in c["queue_patch"]["equities-urgent"])
+            self.assertEqual((slice_cpu, slice_memory), (str(cpu), "%dGi" % (4 * cpu)))
+            self.assertEqual(c["team_patch"]["equities"][0]["value"], str(2400 - cpu))
+            self.assertEqual(c["reserved"]["reserved_cpu"], cpu)
+            self.assertEqual(c["expect"]["urgent_on_time"]["capacity_cpu"]["equities"], cpu)
+            self.assertEqual(c["expect"]["tier_cap"]["cpu"], 2400 - cpu)
+
+    def test_the_sweeps_urgent_jobs_dont_depend_on_research(self):
+        # Slice runs at one job length stand in for the others, so the urgent jobs must match.
+        def urgent(name, seed):
+            params = json.loads((HERE / ("traces/%s.json" % name)).read_text())
+            return [j for j in tracegen.generate(params, seed) if j["tier"] == "urgent"]
+        for seed in (1, 2, 3):
+            self.assertEqual(urgent("q2-3h-u4", seed), urgent("q2-1h-u4", seed))
+            self.assertEqual(urgent("q2-3h-u4", seed), urgent("q2-6h-u4", seed))
+            self.assertEqual(urgent("q2-3h-u8", seed), urgent("q2-6h-u8", seed))
+
+
 class CompareTest(unittest.TestCase):
     def table(self, *files):
         return compare.report([compare.parse(f, "f%d" % i) for i, f in enumerate(files)], ["strict", "borrow"])

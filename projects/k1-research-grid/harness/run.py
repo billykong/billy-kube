@@ -333,7 +333,7 @@ def remove_extras():
 
 def configure(api, config, entitlements):
     """Reset the queues to M1's, apply the configuration's patches and extra
-    queues, and return the specs. A team's sim-cpu quota, over all its
+    queues (patched by "queue_patch"), and return the specs. A team's sim-cpu quota, over all its
     ClusterQueues, must still be what the trace assumes."""
     remove_extras()
     kubectl("apply", "--server-side", "--force-conflicts", "-f", str(K1_DIR / "manifests/cluster-queues.yaml"))
@@ -343,6 +343,8 @@ def configure(api, config, entitlements):
                 kubectl("patch", "clusterqueue", team, "--type=json", "-p", json.dumps(patch))
     for path in config.get("extra_manifests", []):
         kubectl("apply", "--server-side", "-f", str(K1_DIR / path))
+    for queue, patch in config.get("queue_patch", {}).items():
+        kubectl("patch", "clusterqueue", queue, "--type=json", "-p", json.dumps(patch))
     cqs = api.call("GET", KUEUE + "/clusterqueues")["items"]
     for team, cpu in entitlements.items():
         nominal = sum(observe.cpus(r["nominalQuota"]) for cq in cqs if queue_team(cq) == team
