@@ -46,6 +46,7 @@ Each question gives the decision it informs, the configurations compared, the me
 
     So borrowing alone makes the rush wait longer than strict quotas do, more so as the borrower's jobs lengthen. Reclaim keeps the utilisation and brings the rush back to strict quotas or slightly better, for a cost that grows with job length. Seeds differ more than policies do, and the model expects borrowing and strict to tie on seed 3 at 6 hours.
   - *Would surprise us:* the rush waiting longer with reclaim than under strict quotas on most seeds; or borrowing alone not hurting the rush at 3 and 6 hours. The first would argue against lending at all, the second for lending without reclaim.
+- **Sweep result (2026-12-24):** 27 passing runs, three seeds per configuration and length. **Lend, with reclaim.** Lending raised utilisation from about 68% to 82%. Alone, it made the rush wait longer than strict quotas in 7 of 9 seed-by-seed pairs; with reclaim the rush waited less than under strict quotas in all 9. Reclaim threw away 529, 964 and 1,460 CPU-hours a run on average for equities' jobs of 1, 3 and 6 hours, against 350, 860 and 1,550 predicted. Neither surprise happened, and the answer didn't flip at any length. One prediction was only partly right: borrowing's harm grew from 1 to 3 hours but not from 3 to 6. Details in the project README.
 
 ### Q2. What does urgent work cost, and who should pay for it?
 
@@ -150,10 +151,10 @@ Each configuration is added when a question needs it, not as a feature in its ow
 
 | ID | Requirement | Priority | Status |
 | --- | --- | --- | --- |
-| K1-32 | Each question's configurations run against the same trace, one change at a time (NFR-13). | Must | **Partial**: strict, borrowing and reclaim for Q1 (`results/m3/`); baseline, priority, preempt and slice for Q2 (`results/m3-q2/`); no Kueue, strict, reclaim, fair sharing and admission fair sharing for Q3 (`results/m3-q3/`); reclaim, fair sharing and admission fair sharing for sweep Q3a (`results/m4-q3a-*/`) |
-| K1-33 | Each configuration runs 3 or more times with different seeds; results are medians with spread (NFR-11). | Must | **Partial**: 3 seeds each for Q1's three configurations, Q2's four and Q3's five, and for each of sweep Q3a's nine combinations |
-| K1-35 | Each question's swept parameter is run at 3 or more values, so the write-up can say where the answer flips, if it does. | Must | **Partial**: futures' job length for Q3 (1, 3 and 6 h, `results/m4-q3a-*/`): no flip at 1 and 3 h, weakly tested at 6 h. Still to run: Q3's loud-team rate, Q1 and Q2 |
-| K1-38 | Each question's result is written next to its prediction, saying whether the prediction held. | Must | **Partial**: Q1, Q2 and Q3, each on one trace shape, and sweep Q3a, in the project README |
+| K1-32 | Each question's configurations run against the same trace, one change at a time (NFR-13). | Must | **Partial**: strict, borrowing and reclaim for Q1 (`results/m3/`); baseline, priority, preempt and slice for Q2 (`results/m3-q2/`); no Kueue, strict, reclaim, fair sharing and admission fair sharing for Q3 (`results/m3-q3/`); reclaim, fair sharing and admission fair sharing for sweep Q3a (`results/m4-q3a-*/`); strict, borrowing and reclaim for Q1's rush sweep (`results/m4-q1-rush-*/`) |
+| K1-33 | Each configuration runs 3 or more times with different seeds; results are medians with spread (NFR-11). | Must | **Partial**: 3 seeds each for Q1's three configurations, Q2's four and Q3's five, and for each of the nine combinations in sweep Q3a and in Q1's rush sweep |
+| K1-35 | Each question's swept parameter is run at 3 or more values, so the write-up can say where the answer flips, if it does. | Must | **Partial**: futures' job length for Q3 (1, 3 and 6 h, `results/m4-q3a-*/`): no flip at 1 and 3 h, weakly tested at 6 h. Q1's borrower job length ahead of a pre-open rush (1, 3 and 6 h, `results/m4-q1-rush-*/`): no flip. Still to run: Q3's loud-team rate and Q2 |
+| K1-38 | Each question's result is written next to its prediction, saying whether the prediction held. | Must | **Partial**: Q1, Q2 and Q3, each on one trace shape, sweep Q3a and Q1's rush sweep, in the project README |
 
 ### M5. Real workload
 

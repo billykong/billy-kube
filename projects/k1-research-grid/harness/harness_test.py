@@ -14,6 +14,7 @@ import compare
 import metrics
 import observe
 import over_quota
+import rush
 import tracegen
 
 HERE = Path(__file__).parent
@@ -209,6 +210,24 @@ class OverQuotaTest(unittest.TestCase):
         got = over_quota.over_quota(records, "futures", 64, 0, H)
         self.assertEqual(got["over_quota"], 0)
         self.assertIsNone(got["met_while_over"])
+
+
+class RushTest(unittest.TestCase):
+    def test_pools_the_teams_and_leaves_out_thrown_away_work(self):
+        # 128 CPU for 4 h. Equities' job loses its first hour (2 nodes, 64 CPU-h).
+        records = [
+            job("e", "equities", 2, 0, (0, 1, "evicted"), (2, 4)),
+            job("f", "futures", 2, 1, (1, 2), tier="rush"),
+            job("o", "options", 2, 1, (2, 3), tier="rush"),
+        ]
+        got = rush.rush(records, 128, 0, 4 * H)
+        self.assertEqual(got["jobs"], 2)
+        self.assertAlmostEqual(got["mean_wait_h"], 0.5)
+        self.assertAlmostEqual(got["kept_waiting"], 0.5)
+        self.assertAlmostEqual(got["max_wait_h"], 1)
+        self.assertAlmostEqual(got["borrower_delay_h"], 2)
+        self.assertAlmostEqual(got["thrown_away_cpu_h"], 64)
+        self.assertAlmostEqual(got["useful_utilisation"], (64 * 3 + 64 * 2 - 64) / (128 * 4))
 
 
 class ObserveTest(unittest.TestCase):

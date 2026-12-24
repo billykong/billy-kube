@@ -4,13 +4,13 @@ Share one batch grid between research teams so that idle capacity gets used, urg
 
 Requirements and status: [docs/prd/projects/k1-research-compute-grid.md](../../docs/prd/projects/k1-research-compute-grid.md).
 
-**Status:** milestones 1 (grid and queues), 2 (measurement harness) and 3 (configurations under test) are built. Q1 (reclaim), Q2 (priority, preemption and a reserved slice) and Q3 (fair sharing, admission fair sharing and no Kueue) are compared, each on one trace shape. The M4 sweeps, which say where each answer flips, have started: Q3's quiet-team job length (Q3a) is done.
+**Status:** milestones 1 (grid and queues), 2 (measurement harness) and 3 (configurations under test) are built. Q1 (reclaim), Q2 (priority, preemption and a reserved slice) and Q3 (fair sharing, admission fair sharing and no Kueue) are compared, each on one trace shape. The M4 sweeps, which say where each answer flips, have started: Q3's quiet-team job length (Q3a) and Q1's borrower job length ahead of a pre-open rush are done.
 
 ## Questions
 
 The PRD has the full questions, with predictions written before any run. In short:
 
-1. **Q1:** should teams lend idle quota to each other? Strict quotas, borrowing and borrowing with reclaim compared below on one trace shape; the sweep (M4) is still to come.
+1. **Q1:** should teams lend idle quota to each other? Strict quotas, borrowing and borrowing with reclaim compared below on one trace shape, then ahead of a pre-open rush at three borrower job lengths. **Answer: yes, with reclaim.**
 2. **Q2:** what does urgent work cost, and who should pay for it? Baseline, priority, preemption and a reserved slice compared below on one trace shape; the sweep (M4) is still to come.
 3. **Q3:** does fair sharing stop the loudest team from winning? No Kueue, strict quotas, reclaim, fair sharing and admission fair sharing compared below on one trace shape, then with the quiet team over its quota at three job lengths (Q3a); the loud team's rate (Q3b) is still to come.
 
@@ -132,6 +132,61 @@ Futures and options waited the same under all four configurations, to within a t
 
 The runs are in `results/m3-q2/`: five from commit `3da6dd2` and seven from `842358c`, which changed only the checks (see "Findings so far"). Three runs from `3da6dd2` failed that check before it was fixed, and are kept there, left out of the table. The comparison's `reclaim_wait_h` rows for preempt are an artefact of the metric, since fixed: it counted another team's job starting just after any eviction as a reclaim.
 
+## Q1 sweep: lending ahead of a pre-open rush
+
+**Lend idle quota, and turn on reclaim.** Lending raised grid use from about 68% to 82%. On its own it made the lenders' rush wait longer than strict quotas did in 7 of 9 comparisons. With reclaim the rush waited less than under strict quotas in all 9, and grid use stayed as high. The price is repeated work, mostly the borrower's (86-99% of it in 8 of 9 runs), and it tends to grow with the borrower's job length: equal to 3% of what equities ran with 1-hour jobs and 8% with 6-hour jobs (medians).
+
+Equities, the borrower, asks for 1.6 times its quota all day. Futures and options are quiet, then both rush at 1.5 times quota from hour 10 to 12 (`harness/traces/q1-rush-*.json`). Equities' job length is swept. Cells are the median of three seeds (min to max), over the 7 trace hours after warm-up; rush figures are for both lenders' rush jobs together, 120 to 130 a run.
+
+| Equities' jobs | | Strict | Borrowing | Borrowing + reclaim |
+| --- | --- | --- | --- | --- |
+| 1 h | Rush, mean wait | 0.13 h (0.10 to 0.50) | 0.22 h (0.17 to 0.47) | 0.11 h (0.09 to 0.42) |
+| | Rush jobs kept waiting over 6 min | 37% (14 to 55) | 42% (36 to 51) | 22% (10 to 39) |
+| | Grid utilisation | 67% | 82% | 82% |
+| | Equities, mean wait | 2.2 h | 0.5 h | 0.6 h |
+| | Thrown away, CPU-hours | none | none | 620 (321 to 647) |
+| 3 h | Rush, mean wait | 0.16 h (0.09 to 0.43) | 0.26 h (0.15 to 0.73) | 0.13 h (0.08 to 0.40) |
+| | Rush jobs kept waiting over 6 min | 42% (12 to 52) | 42% (33 to 86) | 27% (16 to 45) |
+| | Grid utilisation | 68% | 82% | 82% |
+| | Equities, mean wait | 2.0 h | 0.2 h | 0.2 h |
+| | Thrown away, CPU-hours | none | none | 795 (391 to 1,706) |
+| 6 h | Rush, mean wait | 0.15 h (0.10 to 0.46) | 0.24 h (0.10 to 0.83) | 0.12 h (0.07 to 0.38) |
+| | Rush jobs kept waiting over 6 min | 40% (18 to 54) | 44% (23 to 81) | 28% (13 to 32) |
+| | Grid utilisation | 68% | 82% | 82% |
+| | Equities, mean wait | 1.7 h | 0.2 h | 0.2 h |
+| | Thrown away, CPU-hours | none | none | 1,758 (254 to 2,368) |
+
+Seeds differ more than policies do, so compare each seed with itself. Change in the rush's mean wait against strict quotas, in hours, for seeds 1, 2 and 3:
+
+| Equities' jobs | Borrowing | Borrowing + reclaim |
+| --- | --- | --- |
+| 1 h | +0.08, -0.03, +0.07 | -0.02, -0.08, -0.01 |
+| 3 h | +0.10, +0.30, +0.06 | -0.04, -0.03, -0.01 |
+| 6 h | +0.09, +0.36, 0.00 | -0.03, -0.08, -0.03 |
+
+| Prediction | Result |
+| --- | --- |
+| Borrowing alone makes the rush wait longer than strict quotas do | **Right in 7 of 9 pairs.** Seed 2 went the other way with 1-hour jobs. Seed 3 tied with 6-hour jobs, as the model expected |
+| More so as the borrower's jobs lengthen | **Partly.** Averaged over seeds the extra wait was 0.04 h with 1-hour jobs, then 0.15 h with both 3 and 6-hour jobs |
+| Reclaim brings the rush back to strict quotas or slightly better, and keeps the utilisation | **Right.** Better in all 9 pairs, by 0.01 to 0.08 h, with utilisation within half a point of borrowing alone |
+| Reclaim's cost grows with job length: 350, 860 and 1,550 CPU-hours | **Right on average:** 529, 964 and 1,460. Seeds vary a lot, and on seed 3 the 6-hour jobs cost the least |
+| Would surprise us: the rush waiting longer with reclaim than under strict quotas | **Didn't happen** |
+| Would surprise us: borrowing alone not hurting the rush at 3 and 6 hours | **Didn't happen.** It hurt in 5 of 6 pairs |
+| *From Q1's first prediction:* utilisation up 15-30% | **Right on this trace:** up 16-24% relative to strict quotas |
+| *From Q1's first prediction:* without reclaim, the lender's longest waits grow to about the borrower's job length | **Wrong again.** The longest rush wait was 1.2 to 3.7 h with borrowing and 1.2 to 3.2 h with strict quotas, whatever the job length |
+
+**The borrower gains too.** Even counting requeueing and redone work, equities' jobs finished sooner with reclaim than under strict quotas in every seed: a mean delay of 0.6, 0.4 and 0.9 h against 2.3, 2.0 and 1.7 h. Leaving out the thrown-away work, a check added after seeing the results, the grid still did 6 to 16 points more useful work than under strict quotas.
+
+**Why borrowing alone hurts less than a job length.** A lender waits for the next few of equities' jobs to finish, not for a whole one.
+
+**What reclaim can't fix.** The longest waits, up to 3 hours, are of jobs over their own team's quota during the rush. Every job owed its own team's quota started within 3 trace minutes. Reclaim only returns a team's own share; the rest need more capacity, a smaller rush or priorities.
+
+**The queue model held up.** Replaying the same three traces through it, unchanged since the prediction, its rush mean wait averaged over seeds is within 0.02 h of the grid's under strict quotas and reclaim. It is 0.05 to 0.10 h too high for borrowing alone, and it put the thrown-away work 10-28% too low.
+
+**What this doesn't show.** One rush shape and size, invented traces, three seeds, and jobs without checkpoints. Checkpointing would make reclaim cheaper.
+
+All 27 runs passed at the first attempt except one stopped partway and redone. They are in `results/m4-q1-rush-{1h,3h,6h}/`, all from commit `63fac9a`. The rush figures come from `python3 harness/rush.py results/m4-q1-rush-*`.
+
 ## Q1, with reclaim: lenders taking their quota back
 
 **Reclaim works, and on this trace it changes almost nothing.** When a team wanted back quota it had lent, its job started within 2 s (2 trace minutes) instead of up to 12. That cost the borrower 0-17 evictions a run, and under 0.4% of the CPU-hours it ran was thrown away. Everything else, including the lenders' p99 wait, came out the same as borrowing without reclaim, because the lenders' long waits came from their own bursts, which reclaim can't help.
@@ -158,7 +213,7 @@ A job is **owed** its own quota if, when submitted, its team's CPU in use plus i
 
 **Why reclaim barely shows.** Most of the lenders' long waits came when they were themselves over quota, for example options at 3,488 CPU against its 2,000 on seed 2. Reclaim only gives a team back its *own* share, so those jobs waited under every policy that lends. On seed 2 no lender ever wanted its own share back while it was lent, and Kueue rightly evicted nothing.
 
-**What this doesn't show.** As in the first look, the grid was seldom full and the borrower's jobs were short (median 1 h), so a lender kept waiting without reclaim lost at most 12 minutes. Reclaim's value grows with the borrower's job length, which is the M4 sweep.
+**What this doesn't show.** As in the first look, the grid was seldom full and the borrower's jobs were short (median 1 h), so a lender kept waiting without reclaim lost at most 12 minutes. The M4 sweep, above, tests that with a busier grid.
 
 The runs are in `results/m3/`: strict, borrowing and reclaim on seed 3 from commit `b3181e7`, and reclaim on seeds 1 and 2 from `05d7b67`. Between the two commits only the checks changed (see "How a run is measured"), so the runs themselves are the same. Two earlier reclaim runs on seeds 1 and 2 failed the grid-keeps-up check and are kept there, left out of the table (see "Findings so far").
 
