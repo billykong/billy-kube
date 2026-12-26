@@ -4,14 +4,14 @@ Share one batch grid between research teams so that idle capacity gets used, urg
 
 Requirements and status: [docs/prd/projects/k1-research-compute-grid.md](../../docs/prd/projects/k1-research-compute-grid.md).
 
-**Status:** milestones 1 (grid and queues), 2 (measurement harness) and 3 (configurations under test) are built. Q1 (reclaim), Q2 (priority, preemption and a reserved slice) and Q3 (fair sharing, admission fair sharing and no Kueue) are compared, each on one trace shape. The M4 sweeps, which say where each answer flips, have started: Q3's quiet-team job length (Q3a) and Q1's borrower job length ahead of a pre-open rush are done.
+**Status:** milestones 1 (grid and queues), 2 (measurement harness) and 3 (configurations under test) are built. Q1 (reclaim), Q2 (priority, preemption and a reserved slice) and Q3 (fair sharing, admission fair sharing and no Kueue) are compared, each on one trace shape. The M4 sweeps, which say where each answer flips, have started: Q3's quiet-team job length (Q3a), Q1's borrower job length ahead of a pre-open rush, and Q2's research job length and urgent rate are done.
 
 ## Questions
 
 The PRD has the full questions, with predictions written before any run. In short:
 
 1. **Q1:** should teams lend idle quota to each other? Strict quotas, borrowing and borrowing with reclaim compared below on one trace shape, then ahead of a pre-open rush at three borrower job lengths. **Answer: yes, with reclaim.**
-2. **Q2:** what does urgent work cost, and who should pay for it? Baseline, priority, preemption and a reserved slice compared below on one trace shape; the sweep (M4) is still to come.
+2. **Q2:** what does urgent work cost, and who should pay for it? Baseline, priority, preemption and a reserved slice compared below on one trace shape, then preemption against slices of two sizes over research job length and urgent rate. **Answer: let urgent work evict research, and let the same team's research pay.**
 3. **Q3:** does fair sharing stop the loudest team from winning? No Kueue, strict quotas, reclaim, fair sharing and admission fair sharing compared below on one trace shape, then with the quiet team over its quota at three job lengths (Q3a); the loud team's rate (Q3b) is still to come.
 
 ## Q3: does fair sharing stop the loudest team?
@@ -115,7 +115,7 @@ Futures and options waited the same under all four configurations, to within a t
 
 | Prediction | Result |
 | --- | --- |
-| Preemption is cheaper when ordinary jobs are short, and the slice is cheaper once they run for hours | **Right for short jobs.** With research jobs of about an hour, preemption threw away 130 CPU-hours where the slice left 1,169 idle: 2 to 18 times less, depending on the seed. Thrown-away work is 0.3-1.2% of the CPU-hours equities ran. Where the answer flips needs the run-time sweep (M4), not yet done |
+| Preemption is cheaper when ordinary jobs are short, and the slice is cheaper once they run for hours | **Right for short jobs.** With research jobs of about an hour, preemption threw away 130 CPU-hours where the slice left 1,169 idle: 2 to 18 times less, depending on the seed. Thrown-away work is 0.3-1.2% of the CPU-hours equities ran. The sweep below found no flip with jobs of up to 6 hours |
 | Both meet a "seconds to admission" target | **Half right.** Preemption did: every urgent job started within 3 trace minutes, as near to "at once" as the harness can resolve. The slice didn't: it worked as configured, but 256 CPU was too small for the bursts (below) |
 | Would surprise us: preemption costing more than the slice even with short jobs, for example because one urgent job evicts many small ones | **Didn't happen.** There were fewer evictions than urgent jobs, and all evicted jobs requeued and finished |
 | Would surprise us: admission taking more than seconds under preemption | **Didn't happen** |
@@ -128,9 +128,42 @@ Futures and options waited the same under all four configurations, to within a t
 
 **What each run proves** (`checks.py`). Priority and preempt runs must give every urgent Workload priority 1000 and every research one 100. In a preempt run, every eviction must be `InClusterQueue`, and every urgent job that fits in equities' quota once research is evicted must start within 4 s. In a slice run, research must never hold more than 2,144 CPU (it peaked at exactly that), and every urgent job that fits in the free part of the slice must start within 4 s.
 
-**What this doesn't show.** One trace shape, with research jobs of about an hour, and urgent work at one rate. The sweep over research job length and urgent rate (M4) is where preemption and the slice could swap places. KWOK jobs have no checkpoints, so an evicted job restarts from zero; with checkpoints, preemption would cost less.
+**What this doesn't show.** One trace shape, with research jobs of about an hour, and urgent work at one rate. The sweep below varies both. KWOK jobs have no checkpoints, so an evicted job restarts from zero; with checkpoints, preemption would cost less.
 
 The runs are in `results/m3-q2/`: five from commit `3da6dd2` and seven from `842358c`, which changed only the checks (see "Findings so far"). Three runs from `3da6dd2` failed that check before it was fixed, and are kept there, left out of the table. The comparison's `reclaim_wait_h` rows for preempt are an artefact of the metric, since fixed: it counted another team's job starting just after any eviction as a reclaim.
+
+### Q2 sweep: longer research jobs, more urgent work
+
+**Preemption stayed the cheapest way to start urgent work on time, with research jobs of up to 6 hours and urgent work at up to 8% of quota.** A slice big enough to do the same job cost 2.5 to 7.7 times as much. This goes against the first prediction, that a slice wins once research jobs run for hours.
+
+**Cost only means something at equal service.** The busier urgent work is, the less a slice sits idle, so a slice that is too small looks cheap exactly when it is failing. So the target was set first: at most about 1% of urgent jobs wait more than 6 trace minutes. Each urgent rate then got a second slice, sized by a queue model to meet it. The traces are Q2's with research at 1.6 times equities' quota, so that its queue stays full (`harness/traces/q2-<length>-u<rate>.json`), over 7 trace hours after warm-up.
+
+Cells are the average cost of three seeds in CPU-hours (min to max), then the urgent jobs that waited over 6 trace minutes, all seeds together. A slice has its own queue, so its figures don't depend on the research jobs; it was run at 3 hours only.
+
+| Research jobs, urgent work | Preempt: thrown away | 256 CPU slice: idle | Sized slice: idle |
+| --- | --- | --- | --- |
+| 1 h, 4% | 355 (194 to 487), 0 of 98 late | as at 3 h | as at 3 h |
+| 3 h, 4% | 604 (527 to 729), 0 of 98 | 944 (863 to 1,006), 31 of 98 | 512 CPU: 2,724 (2,630 to 2,787), 2 of 98 |
+| 6 h, 4% | 1,086 (485 to 1,476), 0 of 98 | as at 3 h | as at 3 h |
+| 3 h, 2% | 417 (289 to 572), 0 of 46 | 1,334 (1,104 to 1,495), 3 of 46 | 384 CPU: 2,230 (2,001 to 2,391), 1 of 46 |
+| 3 h, 8% | 1,115 (874 to 1,544), 0 of 169 | 334 (308 to 357), 92 of 169 | 768 CPU: 4,027 (3,693 to 4,256), 0 of 169 |
+| 6 h, 8% | 1,334 (965 to 2,038), 0 of 169 | as at 3 h | as at 3 h |
+
+| Prediction | Result |
+| --- | --- |
+| Preemption is the cheapest option that meets the target on all six traces, by 3 times or more | **Right, but by less in one case.** The sized slice cost 2.5 times as much at 6 h and 4%, and 3.0 to 7.7 times elsewhere. It was dearer in every seed too |
+| Preemption's cost grows with both, by about 3.6 times from 1 to 6 h and from 2 to 8% urgent | **Right direction, less steep:** 3.1 times with job length and 2.7 times with urgent rate |
+| The 256 CPU slice becomes cheaper than preemption at 8% urgent, by failing | **Right.** 334 CPU-hours against 1,115, with 92 of 169 urgent jobs late and one waiting 5.5 hours |
+| Would surprise us: a sized slice costing less than preemption on the average of three seeds | **Didn't happen** |
+| Would surprise us: preemption keeping any urgent job waiting over 6 minutes | **Didn't happen.** The longest wait was 3 trace minutes, as near to "at once" as the harness can resolve |
+
+**What it costs the research.** In the worst case, 6 h and 8%, preemption threw away 1,334 CPU-hours, 8% of equities' quota over the window (12% in the worst seed). At 1 h and 4% it was 2%.
+
+**The model's costs were too low.** Preemption cost more than predicted in all six cases, by 3 to 78%. Part of that is which seeds were run: the predictions were averages of 60. Part is the model: replaying the same 18 runs 100 times each, with timings shifted by up to 2 real seconds, it averaged 13,161 CPU-hours thrown away against 14,734 measured, and no replay reached the measured total. Kueue did evict roughly the newest job first, as the model assumes; the cause of the gap isn't known. Those shifts alone moved a single run's cost by 20 to 40% either way in many cases, so single runs shouldn't be compared.
+
+**What this doesn't show.** Research jobs longer than 6 hours. Preemption's cost was still growing with job length, so the slice could win with jobs that run for days. The sized slices for 2% and 4% came out at about 2% late, not 1%, on one and two jobs, so whether they meet the target is not settled; a bigger slice would only cost more. Real jobs with checkpoints would lose less when evicted.
+
+The 36 runs, all passing, are in `results/m4-q2-*/`, all from commit `7cd5d47`.
 
 ## Q1 sweep: lending ahead of a pre-open rush
 
