@@ -115,6 +115,28 @@ Each question gives the decision it informs, the configurations compared, the me
   - *Would surprise us:* fair sharing still serving futures as well as admission fair sharing at 6 hours. Then the prediction was wrong, not just untested, and the simpler mechanism wins across the sweep.
   - *Answered by:* futures' share of what it asked for, over the run and in its worst hour, its p99 wait and its CPU-hours thrown away, per configuration and length. Each run keeps Q3's checks.
 - **Q3a so far (2026-12-23):** three seeds per configuration and length, 27 passing runs. The prediction was wrong at 1 and 3 hours: fair sharing gave futures 96 and 97% of what it asked for, the same as reclaim. At 6 hours it gave 98%, but there the test was weak: the seeds' actual loads were 1.08, 1.30 and 0.85 times quota, and futures was over its quota for 45, 37 and 0% of the window. Evictions take what a team borrowed, not its quota, so they cost repeated work rather than share. Fair sharing threw away 1.4 to 2 times as much as reclaim. Admission fair sharing served futures as well or slightly better (96-99%) and threw nothing away, but left the loud team at 87-92% of what it was owed. So reclaim alone was enough here. Details in the project README.
+- **Sweep Q3b, the loud team submits faster (decided 2026-12-26, before any Q3b run):**
+  - *Why:* Q3 had the loud team at one rate, about 200 jobs an hour. The prediction that its share follows its submission rate without Kueue, and that quotas stop that, needs more than one.
+  - *Trace:* Q3's, with options submitting once, twice and three times as fast (`harness/traces/q3.json`, `q3b-2x.json`, `q3b-3x.json`), so it asks for 1.5, 3 and 4.5 times its quota. That is about 11, 22 and 33 times as many jobs as equities. The other teams' jobs are exactly the same at every rate (unit-tested). Futures still asks for about 0.9 of its quota and equities for 1.2.
+  - *Not faster than three times:* a team can hold at most its quota plus 1,600 CPU, so options' backlog drains slowly once submissions stop. At four times the rate the last job would finish at about 31.8 real minutes, and the harness gives up at 32.
+  - *Configurations:* no Kueue, reclaim, fair sharing and admission fair sharing. Strict quotas are left out: options can't exceed its quota there at any rate. **Q3's 12 passing runs are the first point.** Their configurations, manifests and trace haven't changed since; the harness has, slightly, so their metrics are recomputed from the saved jobs. New: 2 rates x 4 configurations x 3 seeds = 24 runs, about 20 to 30 minutes each, 10 hours in all.
+  - *First, a trial:* at three times the rate the harness submits about 10 jobs a real second, against Q3's 3.7. The first two runs are no Kueue and fair sharing at that rate, seed 1. If either fails `submitted-on-time` or `grid-keeps-up`, the sweep stops there. The fallback is half speed (a trace hour is 2 real minutes), and then Q3's point has to be rerun too.
+  - *Answered by:* options' share of its quota, and what futures and equities got of what they asked for, over the run and in the worst hour, plus CPU-hours thrown away. Each run keeps Q3's checks.
+  - *Prediction,* from a model of all four configurations (billy-notes, `kubernetes/loud-team-model.md`) on the same three seeds. On Q3's own runs its shares were mostly within 2 points of the measured averages and at most 7 out, except futures' worst hour without Kueue (83% against 73% measured). Averages of three seeds:
+
+    | | No Kueue | Reclaim | Fair sharing | Admission fair sharing |
+    | --- | --- | --- | --- | --- |
+    | Options, share of its quota, at 1x / 2x / 3x | 134 / 190 / 222% | 131 / 137 / 138% | 127 / 129 / 129% | 125 / 135 / 130% |
+    | Futures, of what it asked | 90 / 58 / 43% | 99 / 99 / 99% | 99 / 99 / 99% | 98 / 98 / 98% |
+    | Equities, of what it asked | 97 / 72 / 52% | 98 / 97 / 97% | 99 / 100 / 99% | 94 / 91 / 96% |
+    | Equities, worst hour | 90 / 62 / 43% | 95 / 94 / 93% | 99 / 99 / 99% | 84 / 78 / 87% |
+
+    1. *Without Kueue the loud team's share keeps climbing with its rate,* and at three times the rate the other two get about half of what they ask for.
+    2. *With any Kueue configuration the rate hardly matters.* At 1x options already asks for more than it can get, so submitting faster only makes its own queue longer. Futures and equities stay above 95% under reclaim and fair sharing.
+    3. *Admission fair sharing stays the worst of the three for equities,* at 90 to 96%, because its large jobs wait behind small ones. The three seeds vary too much to predict a trend; over 20 seeds the model has it 1 to 3 points lower at the faster rates than at 1x.
+    4. *Work thrown away doesn't grow with the rate:* about Q3's averages, 140 CPU-hours a run for reclaim and 390 for fair sharing. The model gives half those figures but shows no trend.
+
+  - *Would surprise us:* futures or equities falling below 90% of what they asked for under reclaim or fair sharing, at any rate. Then quotas alone don't hold back a loud team, which would change the answer to Q3. Or admission fair sharing serving equities as well as fair sharing at three times the rate, or the quiet teams keeping more than 75% without Kueue there.
 
 ## Model
 
