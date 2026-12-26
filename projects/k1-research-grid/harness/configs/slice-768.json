@@ -1,0 +1,68 @@
+{
+  "about": "As slice, but the slice is 768 CPU: big enough to keep at most about 1% of urgent jobs waiting at one of the swept urgent rates (PRD, Q2 sweep).",
+  "patch": [
+    {
+      "op": "replace",
+      "path": "/spec/resourceGroups/0/flavors/0/resources/0/borrowingLimit",
+      "value": "0"
+    },
+    {
+      "op": "replace",
+      "path": "/spec/resourceGroups/0/flavors/0/resources/1/borrowingLimit",
+      "value": "0"
+    }
+  ],
+  "team_patch": {
+    "equities": [
+      {
+        "op": "replace",
+        "path": "/spec/resourceGroups/0/flavors/0/resources/0/nominalQuota",
+        "value": "1632"
+      }
+    ]
+  },
+  "extra_manifests": [
+    "manifests/urgent-slice.yaml"
+  ],
+  "queue_patch": {
+    "equities-urgent": [
+      {
+        "op": "replace",
+        "path": "/spec/resourceGroups/0/flavors/0/resources/0/nominalQuota",
+        "value": "768"
+      },
+      {
+        "op": "replace",
+        "path": "/spec/resourceGroups/0/flavors/0/resources/1/nominalQuota",
+        "value": "3072Gi"
+      }
+    ]
+  },
+  "queues": {
+    "urgent": "equities-urgent"
+  },
+  "reserved": {
+    "tier": "urgent",
+    "reserved_cpu": 768
+  },
+  "expect": {
+    "borrowing": "none",
+    "evictions": "none",
+    "quota_binds": true,
+    "priorities": {
+      "urgent": 0,
+      "research": 0
+    },
+    "urgent_on_time": {
+      "tier": "urgent",
+      "capacity_cpu": {
+        "equities": 768
+      }
+    },
+    "tier_cap": {
+      "team": "equities",
+      "tier": "research",
+      "cpu": 1632
+    }
+  }
+}

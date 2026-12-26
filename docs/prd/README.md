@@ -30,7 +30,7 @@ Functional requirements are in [02-lab-architecture.md](02-lab-architecture.md) 
 | P02 SR-IOV + Multus | Not started; waits on the NIC check |
 | P03 Cilium vs default CNI | Not started |
 | P04 Boundary design doc | Not started; needs evidence from P01 and P03 |
-| K1 Research compute grid | Milestone 1 (grid and queues) done 2026-11-24. Milestone 2 (measurement harness) built 2026-12-13, with a first Q1 comparison (strict quotas against borrowing). Milestone 3 done 2026-12-22: reclaim compared for Q1; priority classes, urgent preemption and a reserved slice for Q2 (2026-12-15); no Kueue, fair sharing and admission fair sharing for Q3 (2026-12-22). Milestone 4 started: sweep Q3a (the quiet team's job length) done 2026-12-23, Q1's sweep ahead of a pre-open rush done 2026-12-24. Next: the other M4 sweeps |
+| K1 Research compute grid | Milestone 1 (grid and queues) done 2026-11-24. Milestone 2 (measurement harness) built 2026-12-13, with a first Q1 comparison (strict quotas against borrowing). Milestone 3 done 2026-12-22: reclaim compared for Q1; priority classes, urgent preemption and a reserved slice for Q2 (2026-12-15); no Kueue, fair sharing and admission fair sharing for Q3 (2026-12-22). Milestone 4 started: sweep Q3a (the quiet team's job length) done 2026-12-23, Q1's sweep ahead of a pre-open rush done 2026-12-24, Q2's sweep (research job length and urgent rate) done 2026-12-26. Next: sweep Q3b (the loud team's rate) |
 
 ## Conventions
 

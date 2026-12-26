@@ -63,6 +63,32 @@ Each question gives the decision it informs, the configurations compared, the me
   - *Each run proves its policy:* preempt runs' evictions must all be `InClusterQueue`, and every urgent job that fits in equities' quota once research work is evicted must start within 4 s. Slice runs must never let research use the slice, and every urgent job that fits in the slice must start within 4 s.
   - *Cost* in CPU-hours: thrown-away research work for preempt, the slice's idle CPU-hours for slice.
 - **So far (2026-12-15):** one trace shape (research jobs of about an hour), three seeds. Preemption got every urgent job started within 3 trace minutes, as near to "at once" as the harness resolves, and threw away 130 CPU-hours (67-301), 0.3-1.2% of equities' work. The 256 CPU slice left 1,169 CPU-hours idle (644-1,232) and still missed the target: urgent bursts filled it, and urgent jobs queued inside it for up to 84 minutes. Priority alone cut the urgent p99 from 81 to 18 minutes. Equities' research paid under every option (p99 2.5 h to 3.9 h, 4.6 h with the slice); futures and options didn't notice. The first prediction held for short jobs; the second held for preemption only. Where the answer flips needs the run-time and urgent-rate sweep (M4). Details in the project README.
+- **Sweep, research job length and urgent rate (decided 2026-12-24, before any sweep run):**
+  - *Why:* Q2 had research jobs of about an hour and one urgent rate. The prediction that a reserved slice becomes cheaper than preemption is about research jobs that run for hours.
+  - *Cost only means something at equal service.* Q2's 256 CPU slice missed the target. The busier urgent work is, the less that slice sits idle, so it looks cheaper exactly when it is failing. So each urgent rate also gets a slice big enough to meet the target. **The target:** at most about 1% of urgent jobs wait more than 6 trace minutes. The preferred option is the cheapest one that meets it.
+  - *Trace* (`harness/traces/q2-<length>-u<rate>.json`): Q2's, with three changes. Research jobs have a median of 1, 3 or 6 hours (from a third of the median up to twice it). Research asks for 1.6 times equities' quota instead of 1.2, because at 1.2 two of the three seeds' 6-hour traces came out below 1; with 1.6, every seed asks for at least 1.40 times. 13 trace hours, 6 of warm-up. Urgent work is 2, 4 or 8% of equities' quota, with Q2's job sizes. Futures and options are as in Q2.
+  - *Swept one at a time from a middle point:* job length 1, 3 and 6 hours at 4% urgent; urgent rate 2, 4 and 8% at 3 hours; and the corner where preemption should do worst, 6 hours at 8%.
+  - *Configurations:* **preempt** on all six traces. **slice** (256 CPU) and a **sized slice** (384, 512 and 768 CPU for 2, 4 and 8% urgent) on the three 3-hour traces only. A slice has its own ClusterQueue, so its urgent waits and idle time don't depend on the research jobs, and the urgent jobs are the same at every length (unit-tested); its figures stand for the other lengths. 12 combinations x 3 seeds = 36 runs, about 25 minutes each.
+  - *Answered by:* the share of urgent jobs kept waiting over 6 trace minutes, and cost in CPU-hours over the 7 measured hours: thrown away for preempt, idle for a slice. Equities' queue is never empty, so an hour of either is an hour of research lost. Each run keeps Q2's checks.
+  - *Prediction,* from a queue model of equities (billy-notes, `kubernetes/urgent-work-model.md`), replaying 60 seeds of these traces. On Q2's own runs it put the thrown-away work at 444 CPU-hours over three seeds against 498 measured, and idle time within 1%.
+
+    | Cost, CPU-hours (urgent jobs kept waiting) | Preempt | Slice, 256 CPU | Sized slice |
+    | --- | --- | --- | --- |
+    | 1 h jobs, 4% urgent | 200 (0%) | 1,110 (18%) | 2,910 (1%), 512 CPU |
+    | 3 h jobs, 4% urgent | 510 (0%) | as above | as above |
+    | 6 h jobs, 4% urgent | 740 (0%) | as above | as above |
+    | 3 h jobs, 2% urgent | 250 (0%) | 1,440 (8%) | 2,340 (1%), 384 CPU |
+    | 3 h jobs, 8% urgent | 900 (0%) | 440 (49%) | 3,990 (0.4%), 768 CPU |
+    | 6 h jobs, 8% urgent | 1,290 (0%) | as above | as above |
+
+    1. *Preemption is the cheapest option that meets the target on all six traces,* by 3 times or more. **This goes against the first prediction** above, that the slice wins once research jobs run for hours.
+    2. *Preemption's cost grows with both,* by about 3.6 times from 1 to 6-hour jobs and from 2 to 8% urgent.
+    3. *The 256 CPU slice becomes cheaper than preemption at 8% urgent, by failing:* about half of urgent jobs are kept waiting.
+
+    Single seeds vary by about half either way, so 2 is judged on the average of the three seeds.
+  - *Would surprise us:* a sized slice costing less than preemption on the average of three seeds, on any trace; or preemption keeping any urgent job waiting over 6 minutes. The first would bring back the original prediction; the second would leave the slice as the only option that meets the target.
+
+- **Sweep result (2026-12-26):** 36 passing runs, three seeds per combination. **Let urgent work evict research.** Preemption met the target on all six traces (no urgent job waited over 3 trace minutes) and threw away 355 to 1,334 CPU-hours a run on average. The slices sized to meet the target left 2,230 to 4,027 idle, 2.5 to 7.7 times as much. Neither surprise happened, and the answer didn't flip with research jobs of up to 6 hours, so the first prediction was wrong. The 256 CPU slice was cheaper only at 8% urgent, where it kept 54% of urgent jobs waiting. Two predictions were only partly right: preemption's lead was 2.5 times, not 3, at 6 h and 4%, and its cost grew by about 3 times with each swept value, not 3.6. Preemption cost more than the model said in all six cases. Details in the project README.
 
 ### Q3. Does fair sharing stop the loudest team from winning?
 
@@ -151,10 +177,10 @@ Each configuration is added when a question needs it, not as a feature in its ow
 
 | ID | Requirement | Priority | Status |
 | --- | --- | --- | --- |
-| K1-32 | Each question's configurations run against the same trace, one change at a time (NFR-13). | Must | **Partial**: strict, borrowing and reclaim for Q1 (`results/m3/`); baseline, priority, preempt and slice for Q2 (`results/m3-q2/`); no Kueue, strict, reclaim, fair sharing and admission fair sharing for Q3 (`results/m3-q3/`); reclaim, fair sharing and admission fair sharing for sweep Q3a (`results/m4-q3a-*/`); strict, borrowing and reclaim for Q1's rush sweep (`results/m4-q1-rush-*/`) |
-| K1-33 | Each configuration runs 3 or more times with different seeds; results are medians with spread (NFR-11). | Must | **Partial**: 3 seeds each for Q1's three configurations, Q2's four and Q3's five, and for each of the nine combinations in sweep Q3a and in Q1's rush sweep |
-| K1-35 | Each question's swept parameter is run at 3 or more values, so the write-up can say where the answer flips, if it does. | Must | **Partial**: futures' job length for Q3 (1, 3 and 6 h, `results/m4-q3a-*/`): no flip at 1 and 3 h, weakly tested at 6 h. Q1's borrower job length ahead of a pre-open rush (1, 3 and 6 h, `results/m4-q1-rush-*/`): no flip. Still to run: Q3's loud-team rate and Q2 |
-| K1-38 | Each question's result is written next to its prediction, saying whether the prediction held. | Must | **Partial**: Q1, Q2 and Q3, each on one trace shape, sweep Q3a and Q1's rush sweep, in the project README |
+| K1-32 | Each question's configurations run against the same trace, one change at a time (NFR-13). | Must | **Partial**: strict, borrowing and reclaim for Q1 (`results/m3/`); baseline, priority, preempt and slice for Q2 (`results/m3-q2/`); no Kueue, strict, reclaim, fair sharing and admission fair sharing for Q3 (`results/m3-q3/`); reclaim, fair sharing and admission fair sharing for sweep Q3a (`results/m4-q3a-*/`); strict, borrowing and reclaim for Q1's rush sweep (`results/m4-q1-rush-*/`); preempt and two slice sizes for Q2's sweep (`results/m4-q2-*/`) |
+| K1-33 | Each configuration runs 3 or more times with different seeds; results are medians with spread (NFR-11). | Must | **Partial**: 3 seeds each for Q1's three configurations, Q2's four and Q3's five, and for each of the nine combinations in sweep Q3a and in Q1's rush sweep, and for each of the twelve in Q2's sweep |
+| K1-35 | Each question's swept parameter is run at 3 or more values, so the write-up can say where the answer flips, if it does. | Must | **Partial**: futures' job length for Q3 (1, 3 and 6 h, `results/m4-q3a-*/`): no flip at 1 and 3 h, weakly tested at 6 h. Q1's borrower job length ahead of a pre-open rush (1, 3 and 6 h, `results/m4-q1-rush-*/`): no flip. Q2's research job length (1, 3 and 6 h) and urgent rate (2, 4 and 8%, `results/m4-q2-*/`): no flip among options that meet the target. Still to run: Q3's loud-team rate |
+| K1-38 | Each question's result is written next to its prediction, saying whether the prediction held. | Must | **Partial**: Q1, Q2 and Q3, each on one trace shape, sweep Q3a, Q1's rush sweep and Q2's sweep, in the project README |
 
 ### M5. Real workload
 
