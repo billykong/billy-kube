@@ -4,7 +4,7 @@ Share one batch grid between research teams so that idle capacity gets used, urg
 
 Requirements and status: [docs/prd/projects/k1-research-compute-grid.md](../../docs/prd/projects/k1-research-compute-grid.md).
 
-**Status:** milestones 1 (grid and queues), 2 (measurement harness) and 3 (configurations under test) are built. Q1 (reclaim), Q2 (priority, preemption and a reserved slice) and Q3 (fair sharing, admission fair sharing and no Kueue) are compared, each on one trace shape. The M4 sweeps, which say where each answer flips, have started: Q3's quiet-team job length (Q3a), Q1's borrower job length ahead of a pre-open rush, and Q2's research job length and urgent rate are done.
+**Status:** milestones 1 (grid and queues), 2 (measurement harness) and 3 (configurations under test) are built. Q1 (reclaim), Q2 (priority, preemption and a reserved slice) and Q3 (fair sharing, admission fair sharing and no Kueue) are compared, each on one trace shape. The M4 sweeps, which say where each answer flips, are done: Q3's quiet-team job length (Q3a) and loud-team rate (Q3b), Q1's borrower job length ahead of a pre-open rush, and Q2's research job length and urgent rate.
 
 ## Questions
 
@@ -12,7 +12,7 @@ The PRD has the full questions, with predictions written before any run. In shor
 
 1. **Q1:** should teams lend idle quota to each other? Strict quotas, borrowing and borrowing with reclaim compared below on one trace shape, then ahead of a pre-open rush at three borrower job lengths. **Answer: yes, with reclaim.**
 2. **Q2:** what does urgent work cost, and who should pay for it? Baseline, priority, preemption and a reserved slice compared below on one trace shape, then preemption against slices of two sizes over research job length and urgent rate. **Answer: let urgent work evict research, and let the same team's research pay.**
-3. **Q3:** does fair sharing stop the loudest team from winning? No Kueue, strict quotas, reclaim, fair sharing and admission fair sharing compared below on one trace shape, then with the quiet team over its quota at three job lengths (Q3a); the loud team's rate (Q3b) is still to come.
+3. **Q3:** does fair sharing stop the loudest team from winning? No Kueue, strict quotas, reclaim, fair sharing and admission fair sharing compared below on one trace shape, then with the quiet team over its quota at three job lengths (Q3a) and with the loud team submitting up to three times as fast (Q3b). **Answer: quotas with borrowing and reclaim stop it; fair sharing on top adds little, and admission fair sharing is worse for large jobs.**
 
 ## Q3: does fair sharing stop the loudest team?
 
@@ -95,6 +95,42 @@ Futures has 13 to 124 jobs in the window, so its p99 is in effect its one or two
 - *Job length alone.* Because the load and the time over quota change along with it, differences between the lengths aren't the effect of length only. Comparisons between configurations at one length are sound: they use the same jobs.
 
 The runs are in `results/m4-q3a-{1h,3h,6h}/`, all from commit `dd57ac0`: 27 that passed and 11 that failed and were rerun, which are kept there. Nine failed `clock-steady` (cause and fix under "Findings so far"). One reclaim run showed 6,528 CPU admitted against 6,400 for 2.2 s, and one fair-sharing run had a Kueue figure 4.0 s out of date against a limit of 2 s. The cause of those two wasn't found; both reruns passed. In all 11, futures' share is within 1.5 points of the rerun's. The over-quota figures come from `python3 harness/over_quota.py futures results/m4-q3a-*`.
+
+### Sweep Q3b: the loud team submits faster
+
+**With quotas, submitting faster gets a team nothing. Without Kueue, it takes the grid.** At three times the rate the default scheduler gave the loud team 2.5 times its quota and left the other two with 28% and 41% of what they asked for. Under reclaim or fair sharing its share hardly moved, and the other two got at least 97% of what they asked for in every run. The extra jobs only made the loud team's own queue longer.
+
+The trace is Q3's, with options submitting once, twice and three times as fast, so it asks for 1.5, 3 and 4.5 times its quota. The other teams' jobs are the same at every rate (`harness/traces/q3.json`, `q3b-2x.json`, `q3b-3x.json`). The 1x runs are Q3's own. Cells are averages of three seeds, to match the predictions, so the 1x column differs a little from the medians in the Q3 table above.
+
+| Options' rate: 1x / 2x / 3x | No Kueue | Reclaim | Fair sharing | Admission fair sharing |
+| --- | --- | --- | --- | --- |
+| Options (loud), share of its quota | 140 / 209 / 247% | 127 / 129 / 130% | 124 / 127 / 127% | 132 / 123 / 140% |
+| Futures, of what it asked | 86 / 47 / 28% | 99 / 99 / 99% | 99 / 99 / 99% | 99 / 98 / 99% |
+| Futures, worst hour | 73 / 38 / 18% | 97 / 97 / 97% | 97 / 96 / 97% | 97 / 96 / 96% |
+| Equities, of what it asked | 96 / 62 / 41% | 98 / 98 / 97% | 99 / 99 / 99% | 93 / 95 / 87% |
+| Equities, worst hour | 88 / 51 / 35% | 94 / 93 / 93% | 97 / 97 / 98% | 82 / 82 / 72% |
+| Options' median wait | 0.01 / 0.02 / 2.4 h | 0.9 / 5.7 / 9.7 h | 1.0 / 5.9 / 9.9 h | 0.5 / 5.2 / 7.5 h |
+| Thrown away, CPU-hours | none | 141 / 165 / 155 | 392 / 372 / 300 | none |
+
+| Prediction | Result |
+| --- | --- |
+| Without Kueue the loud team's share keeps climbing with its rate, and at 3x the other two get about half of what they ask for | **Right, and worse than predicted.** Options reached 247% of its quota against 222% predicted; futures and equities got 28 and 41% against 43 and 52% |
+| With any Kueue configuration the rate hardly matters; futures and equities stay above 95% under reclaim and fair sharing | **Right for reclaim and fair sharing.** Options' share moved by 3 points and the lowest run of any kept both teams at 97%. Admission fair sharing is less clear: equities fell to 87% at 3x |
+| Admission fair sharing stays the worst of the three for equities, at 90 to 96% | **Right that it's worst; the range was too narrow.** 93, 95 and 87% |
+| Work thrown away doesn't grow with the rate | **Right.** Flat for reclaim, and if anything falling for fair sharing |
+| Would surprise us: futures or equities below 90% under reclaim or fair sharing; admission fair sharing serving equities as well as fair sharing at 3x; the quiet teams keeping more than 75% without Kueue at 3x | **None of these happened** |
+
+**Why no Kueue was worse than predicted.** The model assumed the default scheduler picks among waiting pods at random. It mostly starts the newest: at 3x, three quarters of the pods it started were among the newest 3% waiting. That favours whichever team submits most. Letting the model take the newest pod first 70% of the time (a round number, not a fit) moves it from 222 to 237% for options, and from 43 to 32% for futures, most of the way to what was measured. This check was added after seeing the results.
+
+**Part of that may come from the 60x time scale.** The likely cause, not tested, is the scheduler's back-off: a pod that didn't fit waits up to 10 seconds before it is tried again, while a new pod is tried at once. Ten seconds is 10 minutes of this trace, half of one of options' jobs, but next to nothing on a real grid. There the loud team might win by less. It would still win: with random picking, which has no such bias, the model gives the quiet teams about half of what they ask for.
+
+**Admission fair sharing's weak spot is still large jobs.** At 3x equities' 16-node jobs waited a median 5.2 hours, against 0.9 under fair sharing, while the median 1-4 node job started within 2 trace minutes under both. Whether the rate makes this worse isn't settled: at 2x equities did slightly better than at 1x, and seeds ranged from 83 to 94% at 3x.
+
+**What this means for Q3.** Quotas are what stop the loud team, not the fairness mechanism on top. Reclaim alone was enough here, as in Q3a. Fair sharing kept equities' worst hour 3 to 5 points higher, for two to three times the thrown-away work.
+
+**What this doesn't show.** One grid, with a loud team that submits small, short jobs. A loud team with large or long jobs would hold borrowed nodes for longer, and wasn't tried.
+
+The runs are in `results/m4-q3b-{2x,3x}/`, all from commit `108c1c2`: 24 that passed, and one no-Kueue run at 3x that failed `submitted-on-time` and was rerun, which is kept there. The harness stalled for about 9 seconds in that run and submitted 45 of 4,879 jobs up to 2.9 s late, against a limit of 2 s; the cause wasn't found. What each team got is within 5 points of the rerun's.
 
 ## Q2: what urgent work costs
 
@@ -381,6 +417,7 @@ To try the `Warn` case yourself, patch the binding to `Warn`, then put it back w
 - **Under preemption Kueue admits before the victims' quota shows as released.** It admits the preempting job once its victims are evicted; their quota is released when their pods stop, up to 0.24 s later in Q3. Their pods hold their nodes until then, so pods never outnumber nodes. The capacity check allows a stretch over capacity of up to 2 s only when a Workload was evicted just before or during it.
 - **KWOK sometimes writes a second, later finish time to a pod that has already completed.** Without Kueue, the harness times jobs from their pods, and three pods looked as if they had run for twice their run time, on nodes the scheduler had already given to other pods. The pod watch keeps a pod's first finish and records any later one (`pod_end_rewrites`); one of the four no-Kueue runs since had one.
 - **Kueue reports admission fair-sharing usage in nano-units** (`"4362310002n"`), which the quantity parser didn't handle; the first trial's LocalQueue watch died on it.
+- **Without Kueue, the default scheduler mostly starts the newest pods.** In a long queue the oldest pods are not next in line: with 3,000 or more pods started a run, three quarters were among the newest 3% waiting (Q3b at 3x). The scheduler's back-off is the likely cause, and the 60x time scale would exaggerate it.
 - **Jobs outside Kueue need the KWOK toleration themselves.** Kueue's flavor adds it on admission, so the first no-Kueue trial's pods sat unscheduled.
 - **A busy laptop steps its clock more.** Q3's runs saw 20-30 clock steps each. In one batch of eight, the largest step in every run was 1.3-2 s and all eight failed `clock-steady`; two other kind clusters, which start on boot, were probably running. With them stopped, steps stayed under 1 s, often none. The laptop sleeping mid-run voided three more runs.
 - **KWOK nodes need an address the cluster can route to.** By default they got KWOK's own pod IP, and after a restart kindnet crashed on it and took the pod network down. `scripts/nodes.sh` gives them the Docker network's gateway instead.
