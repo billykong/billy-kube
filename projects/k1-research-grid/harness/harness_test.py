@@ -755,6 +755,22 @@ class TraceTest(unittest.TestCase):
         others = lambda p: [j for j in tracegen.generate(p, 1) if j["team"] != "equities"]
         self.assertEqual(others(self.params), others(louder))
 
+    def test_only_the_loud_team_changes_across_q3b(self):
+        # Q3's runs are the sweep's first point, so everything else must match them.
+        params = [json.loads((HERE / ("traces/%s.json" % n)).read_text()) for n in ("q3", "q3b-2x", "q3b-3x")]
+        for rate, p in enumerate(params, 1):
+            for seed in (1, 2, 3):
+                split = [[j for j in tracegen.generate(q, seed) if (j["team"] == "options") == loud]
+                         for q in (params[0], p) for loud in (False, True)]
+                self.assertEqual(split[0], split[2])
+                self.assertAlmostEqual(len(split[3]) / len(split[1]), rate, delta=0.1 * rate)
+            rest = lambda q: [{k: v for k, v in s.items() if k != "load"} for s in q.pop("streams")]
+            a, b = copy.deepcopy(params[0]), copy.deepcopy(p)
+            self.assertEqual(rest(a), rest(b))
+            for q in (a, b):
+                del q["name"], q["about"]
+            self.assertEqual(a, b)
+
     def test_offered_load_matches_the_request_at_any_run_time(self):
         # Long enough for the average to settle. Ignoring the clipping, or
         # leaving the rate fixed while run times change, misses by far more.
