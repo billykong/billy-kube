@@ -140,6 +140,37 @@ Each question gives the decision it informs, the configurations compared, the me
 
 - **Q3b result (2026-12-27):** 24 passing runs, plus Q3's 12 as the first point. **Submitting faster gets the loud team nothing once there are quotas; without Kueue it takes the grid.** At 1x, 2x and 3x the rate, options' share of its quota was 140, 209 and 247% without Kueue, against 127, 129 and 130% under reclaim and 124, 127 and 127% under fair sharing. Futures and equities got 28 and 41% of what they asked for without Kueue at 3x, and at least 97% in every reclaim and fair-sharing run. None of the surprises happened. Two figures were off: no Kueue was worse than predicted (futures 28% against 43%), because the default scheduler mostly starts the newest pods and the model picked at random; and admission fair sharing gave equities 87% at 3x, below the predicted 90 to 96%. The 60x time scale may exaggerate the first. Details in the project README.
 
+### Real backtest: do the simulated jobs behave like real ones?
+
+- **Why:** Q1 to Q3 rest on simulated jobs. Each has a fixed run time, runs at the same speed however busy the grid is, and loses everything when it is evicted. A real parameter sweep is an Indexed Job of many tasks, and may break all three. If it does, this says which answers move.
+- **Decision:** how a researcher should divide a sweep into tasks, and whether K1's thrown-away figures can be used as they are.
+- **Setup (decided 2026-12-28, before any real run):**
+  - *Data:* one public day, `12302019.NASDAQ_ITCH50.gz` (3.5 GB compressed). It is streamed from the start and cut off after 10:30, probably under 1 GB, and not kept. Kept: the 18 symbols with the most order messages between 09:30 and 10:30, one file each, on the kind worker. The data isn't committed; the script that makes it is, with the files' checksums in every result.
+  - *Backtest:* a toy, in Python's standard library. It rebuilds one symbol's order book and trades against moves of the mid price away from its moving average, with two parameters. Whether it makes money isn't reported.
+  - *Total work is the same in every run:* 72 parameter settings on all 18 symbols, 720 CPU-seconds on an idle laptop. The time window is trimmed once, before any run, so that one setting on all symbols takes 10 seconds.
+  - *Where:* the `real` flavor on the kind worker, one CPU and 512 MiB a task, through the team queues. Each team's `real` quota goes from 1 to 2 CPU for these runs, so a team can borrow up to 6. Real time, not 60x. Only the grid cluster runs.
+- **Part 1, shape and speed:** the sweep as 18 tasks, 1, 3 or 6 at a time, divided *by parameter* (4 settings on every symbol, so tasks are equal) or *by symbol* (every setting on one symbol, so they aren't). 3 x 2 x 3 repeats = 18 runs.
+- **Part 2, eviction:** 6 at a time, divided by parameter into 72, 18 or 6 tasks (10, 40 or 120 CPU-seconds each). Equities runs the sweep on 4 borrowed CPUs, with reclaim on. Futures then asks for its 2 CPUs back, 75, 90 or 105 seconds in, one time per repeat. 3 x 3 = 9 runs, plus 6 uninterrupted runs at 72 and 6 tasks (part 1 has those for 18). **33 runs in all, about 4 hours.**
+- **Answered by:** task run times and the time the whole sweep takes; pod-seconds lost to the eviction, as a share of those run until then; and finished tasks that ran again (there should be none).
+- **Each run proves its setup:** every pod on the kind worker and the `real` flavor; the intended number running at once; the same results from every task whatever the division; in part 2, exactly one eviction, for `InCohortReclamation`, and none in the others.
+- **Prediction,** from a small model (billy-notes, `kubernetes/backtest-task-length.md`). Its inputs are the prototype's speed, about 550,000 messages a second, the symbols' message counts before the open on the same day, a guess of 2 seconds to start a pod, and a guess at the slowdown in 1:
+
+    1. *Real tasks slow each other down.* Against one at a time, a task takes about 1.07 times as long with 3 running and 1.4 times (1.2 to 1.6) with 6, because the laptop has 4 cores with two threads each. The simulated jobs don't do this.
+    2. *Dividing by symbol leaves stragglers.* The longest task is about twice the average one. With 6 at a time the sweep takes about 210 seconds (190 to 235), against 175 divided by parameter. One at a time there is no difference.
+    3. *An evicted sweep loses only the tasks that were running.* The simulated jobs lose all of it:
+
+       | Tasks | Uninterrupted | Lost, of the pod-seconds run so far |
+       | --- | --- | --- |
+       | 72 of 10 s | 190 s | 11% |
+       | 18 of 40 s | 175 s | 34% |
+       | 6 of 120 s | 170 s | 100% |
+
+    4. *Short tasks cost little.* 72 tasks take about 13% longer than 6 when nothing is evicted. If 2 seconds a task is right, the best length is the square root of (2 x start-up time x time between evictions): about 5 minutes for a job evicted every 6 hours.
+
+- **If 3 holds,** the CPU-hours thrown away in Q1 to Q3 are an upper limit for sweeps of short tasks, and eviction looks better still against a reserved slice in Q2.
+- **Would surprise us:** Kueue or the Job controller running finished tasks again after an eviction, which would make the simulated jobs right; 6 at a time finishing no sooner than 3; or the 72-task sweep losing more than 25% to an eviction.
+- **What it won't show:** real clusters' start-up times (image pulls, remote data), sweeps bigger than one node, or speeds that hold for bare metal. The runs are on WSL2 and are labelled so (NFR-15).
+
 ## Model
 
 | Thing | In K1 |
@@ -210,7 +241,7 @@ Each configuration is added when a question needs it, not as a feature in its ow
 
 | ID | Requirement | Priority | Status |
 | --- | --- | --- | --- |
-| K1-40 | A parameter-sweep backtest (Indexed Job) over a slice of the public Nasdaq ITCH 5.0 sample file runs on the `real` flavor through a team queue, to check the simulated job shapes against a real one. | Should | Planned |
+| K1-40 | A parameter-sweep backtest (Indexed Job) over a slice of the public Nasdaq ITCH 5.0 sample file runs on the `real` flavor through a team queue, to check the simulated job shapes against a real one. | Should | **Setup and predictions written** (2026-12-28); nothing run yet |
 | K1-41 | When the C++ order book exists, the backtest uses it. | Could | Planned |
 | K1-22 | Multi-worker jobs (JobSet) admitted all-or-nothing (`waitForPodsReady`), with the default scheduler's partial-allocation deadlock shown. Known behaviour, so a demonstration, not a question. | Could | Planned |
 
