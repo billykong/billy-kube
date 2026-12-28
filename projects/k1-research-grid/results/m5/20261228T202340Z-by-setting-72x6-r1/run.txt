@@ -1,0 +1,12 @@
+env date_utc=2026-12-28T20:23:41Z variant=k1-backtest-by-setting-72x6-r1 git_commit=f6d8387 git_dirty=0 host=LAPTOP-6L0CUJUJ env_type=wsl2 kernel=5.15.167.4-microsoft-standard-WSL2 node_kernel=5.15.167.4-microsoft-standard-WSL2 cpu_model="AMD Ryzen 5 5600H with Radeon Graphics" cpus=8 smt=1 governor=unknown turbo=unknown host_hugepages_2m=0 kind=v0.33.0 context=kind-billy-kube-grid k8s=v1.37.0 cni=kindnet unknown
+run by=setting tasks=72 at_once=6 evict=False repeat=1 name=by-setting-72x6-r1 image=sha256:8de98a9b9a7fbbe9b2c974dfa7151e719e401e4bc8d21a1174e589c3cef37053 data=9985575c6d83 until_ns=37320000000000
+check name=observation-complete result=pass
+check name=all-tasks-finished result=pass finished=72/72
+check name=same-results result=pass sum=184495402641782941 passes=1296
+check name=no-task-failed result=pass failed=0
+check name=on-the-real-node result=pass nodes=billy-kube-grid-worker flavors=real
+check name=tasks-at-once result=pass most=6 expect=6
+check name=policy-evictions result=pass expect=0 evictions=0 reasons=none
+check name=policy-unchanged-during-run result=pass
+metric name=sweep sweep_s=237.5702 task_mean_s=15.5314 task_median_s=15.5650 task_max_s=17.1420 task_cpu_s=1126.0790 load_mean_s=3.7759 start_median_s=1.3214 start_max_s=2.7540 finished_again=0
+summary result=pass

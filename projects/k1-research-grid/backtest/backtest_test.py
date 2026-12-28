@@ -158,7 +158,8 @@ class Runs(unittest.TestCase):
 
     def test_a_task_run_twice_is_counted(self):
         pods, jobs = evicted_run()
-        self.assertEqual(sweep.figures(RUN, pods + [pod("sweep", 0, 31, 33, 40)], jobs, {"sweep": 0})["finished_again"], 1)
+        f = sweep.figures(RUN, pods + [pod("sweep", 0, 31, 33, 40)], jobs, {"sweep": 0})
+        self.assertEqual((f["finished_again"], f["pods_lost"], f["lost_pod_s"]), (1, 2, 12 + 28))
 
     def test_a_good_run_passes(self):
         self.assertEqual(self.failing(RUN, *evicted_run()), [])

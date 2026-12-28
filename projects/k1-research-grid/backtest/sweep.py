@@ -190,8 +190,10 @@ def figures(r, pods, jobs, submitted):
         for p in sweep:
             if p["created"] < at:
                 ok = p["exit"] == 0
+                # A task that finished just before the eviction can be run again: its first run was lost too.
+                redone = ok and any(q["task"] == p["task"] and q["created"] >= at for q in sweep)
                 held = min(at, p["report"]["ended"] if ok and p["report"] else at) - p["created"]
-                spent, lost = spent + held, lost + (0 if ok else held)
+                spent, lost = spent + held, lost + (0 if ok and not redone else held)
                 if not ok:
                     stopped.append((p["ended"] or p["deleted"] or at) - at)
         back = [p["created"] for p in sweep if p["created"] >= at]

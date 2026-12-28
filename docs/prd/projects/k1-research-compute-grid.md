@@ -173,6 +173,12 @@ Each question gives the decision it informs, the configurations compared, the me
 
 - **If 3 holds,** the CPU-hours thrown away in Q1 to Q3 are an upper limit for sweeps of short tasks, and eviction looks better still against a reserved slice in Q2.
 - **Would surprise us:** Kueue or the Job controller running finished tasks again after an eviction, which would make the simulated jobs right; 6 at a time finishing no sooner than 3; or the 72-task sweep losing more than 25% to an eviction.
+- **Result (2026-12-29, 33 runs, all passed;** full tables in the project README**):**
+    1. *Slowdown:* 1.20 times with 3 at once (predicted 1.07, too low) and 1.41 to 1.48 with 6 (predicted 1.4).
+    2. *Stragglers:* wrong. By symbol took 163 s against 169 by parameter, because the busiest symbols started first; the model assumed a random order.
+    3. *Eviction:* right. It lost 14, 36 and 100% of the work so far for 72, 18 and 6 tasks. One task that ended 0.17 s before the eviction ran again, one of the listed surprises; tasks must be safe to run twice.
+    4. *Short tasks:* wrong. 72 tasks took 53% longer than 6. A task costs about 8 seconds of overhead, not 2, so the best length for a job evicted every 6 hours is about 10 minutes.
+    - **Decision:** tasks of minutes, longest first. The thrown-away figures in Q1 to Q3 are an upper limit for sweeps, and right for one long job without checkpoints.
 - **What it won't show:** real clusters' start-up times (image pulls, remote data), sweeps bigger than one node, or speeds that hold for bare metal. The runs are on WSL2 and are labelled so (NFR-15).
 
 ## Model
@@ -245,7 +251,7 @@ Each configuration is added when a question needs it, not as a feature in its ow
 
 | ID | Requirement | Priority | Status |
 | --- | --- | --- | --- |
-| K1-40 | A parameter-sweep backtest (Indexed Job) over a slice of the public Nasdaq ITCH 5.0 sample file runs on the `real` flavor through a team queue, to check the simulated job shapes against a real one. | Should | **Setup and predictions written** (2026-12-28); built (`backtest/`) and tested off the grid; nothing run yet |
+| K1-40 | A parameter-sweep backtest (Indexed Job) over a slice of the public Nasdaq ITCH 5.0 sample file runs on the `real` flavor through a team queue, to check the simulated job shapes against a real one. | Should | **Done** (2026-12-29): 33 runs, all passed. Sweeps of short tasks lose far less to an eviction than the simulated jobs do |
 | K1-41 | When the C++ order book exists, the backtest uses it. | Could | Planned |
 | K1-22 | Multi-worker jobs (JobSet) admitted all-or-nothing (`waitForPodsReady`), with the default scheduler's partial-allocation deadlock shown. Known behaviour, so a demonstration, not a question. | Could | Planned |
 
