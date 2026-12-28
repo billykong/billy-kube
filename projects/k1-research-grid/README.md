@@ -351,6 +351,16 @@ make k1-down
 
 `make k1-run` takes `K1_TRACE`, `K1_CONFIGS`, `K1_SEEDS` and `K1_RESULTS` (defaults `q1`, `strict,borrow,reclaim`, `1,2,3` and `m3`; `make k1-compare` reads the same folder). For Q2: `make k1-run K1_TRACE=q2 K1_CONFIGS=baseline,priority,preempt,slice K1_RESULTS=m3-q2`. For Q3: `make k1-run K1_TRACE=q3 K1_CONFIGS=no-kueue,strict,reclaim,fairshare,afs K1_RESULTS=m3-q3` (about 20 min per run). It deletes all Jobs in the team namespaces first. Don't run `k1-verify` at the same time.
 
+**The real backtest** (K1-40, not run yet) is in `backtest/`: `data.py` makes the data from a public Nasdaq day, `backtest.py` is one task of the sweep, and `sweep.py` runs and checks the 33 runs.
+
+```bash
+make k1-backtest-data    # streams the start of one ITCH day, keeps 18 symbols
+make k1-backtest-image   # image and data onto the kind worker; runs nothing
+make k1-backtest         # the runs, saved to results/m5/ (about 4 hours)
+```
+
+It uses real CPU, so stop every other cluster first; it refuses to start otherwise. `backtest/expected.json` holds the data's checksums and the sum every run's results must add up to.
+
 `K1_CPU_NODES` and `K1_GPU_NODES` resize the simulated grid (`make k1-nodes`); the quotas assume the defaults. `K1_CLUSTER` changes the cluster name. The scripts use a kubeconfig holding only the grid cluster, so they can't act on another cluster by accident.
 
 **Resources:** the grid uses about 2 GB of memory with 216 fake nodes. On a 16 GB WSL2 machine, stop other kind clusters first.

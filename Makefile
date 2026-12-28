@@ -25,7 +25,7 @@ GO_MODULES := $(patsubst %/go.mod,%,$(shell find projects -name go.mod))
 	bench-image bench-load bench-baseline bench-tuned check-latency-node \
 	summarise lint test host-status host-tuning-runtime host-revert-runtime \
 	host-tuning-boot host-revert-boot k1-up k1-nodes k1-verify k1-down \
-	k1-run k1-compare
+	k1-run k1-compare k1-backtest-data k1-backtest-image k1-backtest
 
 cluster-up:
 	kind create cluster --name $(CLUSTER) --config $(KIND_CONFIG)
@@ -101,6 +101,19 @@ k1-run:
 k1-compare:
 	python3 $(K1)/harness/compare.py --configs $(K1_CONFIGS) $(K1)/results/$(K1_RESULTS)
 
+# The real backtest (K1-40): its data (streams most of 1 GB), then its image and
+# data onto the grid's real node, then the 33 runs (about 4 hours; carries on
+# where it stopped). Runs need every other cluster stopped and 5 GB free.
+k1-backtest-data:
+	python3 $(K1)/backtest/data.py fetch
+	python3 $(K1)/backtest/data.py extract
+
+k1-backtest-image:
+	$(K1)/backtest/prepare.sh
+
+k1-backtest:
+	$(K1)/backtest/sweep.sh
+
 k1-down:
 	kind delete cluster --name $(K1_CLUSTER)
 
@@ -114,10 +127,11 @@ lint:
 	@unformatted=$$(gofmt -l $(GO_MODULES)); \
 	  if [ -n "$$unformatted" ]; then echo "gofmt needed: $$unformatted"; exit 1; fi
 	for m in $(GO_MODULES); do (cd $$m && go vet ./...) || exit 1; done
-	python3 -m py_compile scripts/*.py $(K1)/harness/*.py
+	python3 -m py_compile scripts/*.py $(K1)/harness/*.py $(K1)/backtest/*.py
 
 test:
 	for m in $(GO_MODULES); do (cd $$m && go test ./...) || exit 1; done
 	for t in $(SH_TESTS); do $$t || exit 1; done
 	cd scripts && python3 summarise_test.py
 	cd $(K1)/harness && python3 harness_test.py
+	cd $(K1)/backtest && python3 backtest_test.py

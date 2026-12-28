@@ -149,6 +149,10 @@ Each question gives the decision it informs, the configurations compared, the me
   - *Backtest:* a toy, in Python's standard library. It rebuilds one symbol's order book and trades against moves of the mid price away from its moving average, with two parameters. Whether it makes money isn't reported.
   - *Total work is the same in every run:* 72 parameter settings on all 18 symbols, 720 CPU-seconds on an idle laptop. The time window is trimmed once, before any run, so that one setting on all symbols takes 10 seconds.
   - *Where:* the `real` flavor on the kind worker, one CPU and 512 MiB a task, through the team queues. Each team's `real` quota goes from 1 to 2 CPU for these runs, so a team can borrow up to 6. Real time, not 60x. Only the grid cluster runs.
+  - *As built (2026-12-28, before any run; the predictions below are unchanged):*
+    - The window ends at 10:22: 5.5 million messages, about 9 to 10 seconds a setting. The download was 918 MB.
+    - Each task also loads its data, about 2.5 seconds for all 18 symbols. The model left this out, so prediction 4 is probably too kind to short tasks. It is measured on its own (`load_mean_s`).
+    - The busiest symbol (QQQ) has 2.17 times the average messages; the model assumed 1.92, from before the open.
 - **Part 1, shape and speed:** the sweep as 18 tasks, 1, 3 or 6 at a time, divided *by parameter* (4 settings on every symbol, so tasks are equal) or *by symbol* (every setting on one symbol, so they aren't). 3 x 2 x 3 repeats = 18 runs.
 - **Part 2, eviction:** 6 at a time, divided by parameter into 72, 18 or 6 tasks (10, 40 or 120 CPU-seconds each). Equities runs the sweep on 4 borrowed CPUs, with reclaim on. Futures then asks for its 2 CPUs back, 75, 90 or 105 seconds in, one time per repeat. 3 x 3 = 9 runs, plus 6 uninterrupted runs at 72 and 6 tasks (part 1 has those for 18). **33 runs in all, about 4 hours.**
 - **Answered by:** task run times and the time the whole sweep takes; pod-seconds lost to the eviction, as a share of those run until then; and finished tasks that ran again (there should be none).
@@ -241,7 +245,7 @@ Each configuration is added when a question needs it, not as a feature in its ow
 
 | ID | Requirement | Priority | Status |
 | --- | --- | --- | --- |
-| K1-40 | A parameter-sweep backtest (Indexed Job) over a slice of the public Nasdaq ITCH 5.0 sample file runs on the `real` flavor through a team queue, to check the simulated job shapes against a real one. | Should | **Setup and predictions written** (2026-12-28); nothing run yet |
+| K1-40 | A parameter-sweep backtest (Indexed Job) over a slice of the public Nasdaq ITCH 5.0 sample file runs on the `real` flavor through a team queue, to check the simulated job shapes against a real one. | Should | **Setup and predictions written** (2026-12-28); built (`backtest/`) and tested off the grid; nothing run yet |
 | K1-41 | When the C++ order book exists, the backtest uses it. | Could | Planned |
 | K1-22 | Multi-worker jobs (JobSet) admitted all-or-nothing (`waitForPodsReady`), with the default scheduler's partial-allocation deadlock shown. Known behaviour, so a demonstration, not a question. | Could | Planned |
 
