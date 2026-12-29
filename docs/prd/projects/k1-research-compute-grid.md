@@ -6,7 +6,7 @@
 
 This is the first of the "Kubernetes for trading firms" projects (billy-notes `career/low-latency-trading-roadmap.md`). Trading firms mostly keep the hot path off Kubernetes, but research compute (backtests, simulations, training) is a common Kubernetes workload there, and researcher turnaround is what the platform is judged on.
 
-Implementation and findings: [projects/k1-research-grid/](../../../projects/k1-research-grid/README.md).
+Implementation and findings: [projects/k1-research-grid/](../../../projects/k1-research-grid/README.md). The README is the short account; "details in the project README" below means its [EXPERIMENTS.md](../../../projects/k1-research-grid/EXPERIMENTS.md).
 
 ## What counts as a result
 
@@ -259,7 +259,7 @@ Each configuration is added when a question needs it, not as a feature in its ow
 
 | ID | Requirement | Priority | Status |
 | --- | --- | --- | --- |
-| K1-50 | Project README: the three questions, predictions, method, results against predictions, caveats, and the decision each result supports (NFR-60). | Must | Planned |
+| K1-50 | Project README: the three questions, predictions, method, results against predictions, caveats, and the decision each result supports (NFR-60). | Must | **Done** (2026-12-29): the README tells the whole story; the experiments and the harness each have their own file |
 | K1-51 | Blog post arguing that a shared grid's fairness is measured, not configured, with Q1-Q3 as the evidence, and saying where the answers would change. | Should | Planned |
 
 ## Acceptance criteria

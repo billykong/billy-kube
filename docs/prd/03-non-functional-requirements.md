@@ -62,7 +62,7 @@ These apply to every project and to the shared lab. A project file may tighten t
 
 | ID | Requirement | Priority | Status |
 | --- | --- | --- | --- |
-| NFR-60 | Each project README has Hypothesis, Setup/Method, Results, Caveats and Takeaways sections, and links back to its PRD file. | Must | **Partial**: P01 has all but Results/Takeaways (pending runs) |
+| NFR-60 | Each project README has Hypothesis, Setup/Method, Results, Caveats and Takeaways sections, and links back to its PRD file. | Must | **Partial**: P01 has all but Results/Takeaways (pending runs); K1 has all of them |
 | NFR-61 | Writing is plain and short: explain the mechanism, show the commands, state the limits. | Should | Ongoing |
 | NFR-62 | Reusable lessons graduate to billy-notes as standalone notes; this repo links to them. | Should | Ongoing |
 | NFR-63 | Nothing published contains employer names, code, configs, logs, metrics or architecture details. | Must | Ongoing |
