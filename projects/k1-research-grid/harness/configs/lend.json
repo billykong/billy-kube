@@ -1,0 +1,26 @@
+{
+  "about": "Lending with reclaim, and urgent jobs go first in their team's queue but evict nothing.",
+  "patch": [
+    {
+      "op": "replace",
+      "path": "/spec/preemption/reclaimWithinCohort",
+      "value": "Any"
+    }
+  ],
+  "priority_classes": {
+    "urgent": "pre-open-urgent",
+    "research": "research",
+    "rush": "research"
+  },
+  "expect": {
+    "borrowing": "some",
+    "evictions": "any",
+    "eviction_reason": "InCohortReclamation",
+    "reclaim": true,
+    "priorities": {
+      "urgent": 1000,
+      "research": 100,
+      "rush": 100
+    }
+  }
+}

@@ -17,6 +17,8 @@ configuration file says what to expect (see configs/*.json):
   eviction_reason  if set, every eviction must have this reason (for
               example InCohortReclamation: a lender taking back its quota),
               or one of these reasons, if a list.
+  every_reason  true: each reason in that list must also have occurred, so a
+              run of two kinds of eviction together really had both.
   fair_sharing  true: Kueue reported a weighted share above 0 for some
               ClusterQueue, so fair sharing was on and somebody borrowed.
   admission_fair_sharing  true: Kueue reported consumed CPU for every
@@ -307,6 +309,8 @@ def check_run(records, params, expect, observed, spec_unchanged, observed_fully)
     allowed = expect.get("eviction_reason")
     allowed = [allowed] if isinstance(allowed, str) else allowed
     right_reason = allowed is None or set(reasons) <= set(allowed)
+    if expect.get("every_reason"):
+        right_reason = set(reasons) == set(allowed)
     count_ok = expect["evictions"] == "any" or (evictions > 0) == (expect["evictions"] == "some")
     out.append(("policy-evictions", count_ok and right_reason,
                 "expect=%s evictions=%d reasons=%s" % (expect["evictions"], evictions, ",".join(reasons) or "none")))
