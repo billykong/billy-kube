@@ -4,7 +4,7 @@ Share one batch grid between research teams so that idle capacity gets used, urg
 
 Requirements and status: [docs/prd/projects/k1-research-compute-grid.md](../../docs/prd/projects/k1-research-compute-grid.md).
 
-**Status:** milestones 1 (grid and queues), 2 (measurement harness) and 3 (configurations under test) are built. Q1 (reclaim), Q2 (priority, preemption and a reserved slice) and Q3 (fair sharing, admission fair sharing and no Kueue) are compared, each on one trace shape. The M4 sweeps, which say where each answer flips, are done: Q3's quiet-team job length (Q3a) and loud-team rate (Q3b), Q1's borrower job length ahead of a pre-open rush, and Q2's research job length and urgent rate.
+**Status:** milestones 1 (grid and queues), 2 (measurement harness) and 3 (configurations under test) are built. Q1 (reclaim), Q2 (priority, preemption and a reserved slice) and Q3 (fair sharing, admission fair sharing and no Kueue) are compared, each on one trace shape. The M4 sweeps, which say where each answer flips, are done: Q3's quiet-team job length (Q3a) and loud-team rate (Q3b), Q1's borrower job length ahead of a pre-open rush, and Q2's research job length and urgent rate. The M5 backtest, which checks the simulated jobs against a real sweep, is done.
 
 ## Questions
 
@@ -315,6 +315,50 @@ The lenders also burst past their own quotas, so they gained from borrowing too.
 
 The full table comes from `make k1-compare`. The runs are in `results/m2/`, all from commit `8cb0a99`.
 
+## The real backtest: do the simulated jobs behave like real ones?
+
+**Short tasks turn an eviction from a restart into a small loss, but each task costs about 8 seconds of overhead.** A real parameter sweep evicted once lost 14% of its work so far as 72 tasks, 36% as 18 and all of it as 6. The simulated jobs always lose everything, so the CPU-hours thrown away in Q1 to Q3 are an upper limit for sweeps like this one.
+
+The sweep is a toy backtest of 72 settings on 18 symbols of real Nasdaq order messages, run as an Indexed Job on the kind worker: real CPU, real time. 33 runs, three of each kind, all passed. Speeds are from a 4-core laptop under WSL2, not bare metal.
+
+| 6 tasks at a time | 72 tasks | 18 tasks | 6 tasks |
+| --- | --- | --- | --- |
+| One task's run time | 15.5 s | 52 s | 149 s |
+| Whole sweep, uninterrupted | 236 s | 169 s | 154 s |
+| Whole sweep, evicted once | 293 s | 246 s | 287 s |
+| Lost, of the pod-seconds run so far | 14% (8 to 21) | 36% (23 to 47) | 100% |
+
+| 18 tasks | 1 at a time | 3 | 6 |
+| --- | --- | --- | --- |
+| Divided by parameter, whole sweep | 690 s | 273 s | 169 s |
+| Divided by symbol, whole sweep | 649 s | 258 s | 163 s |
+| A task's run time against 1 at a time, by parameter | 1 | 1.20 | 1.48 |
+| The same, by symbol | 1 | 1.20 | 1.41 |
+
+| Prediction | Result |
+| --- | --- |
+| Tasks slow each other: 1.07 times with 3 at once, 1.4 (1.2 to 1.6) with 6 | **Right with 6, too low with 3.** 1.20 with 3, and 1.41 to 1.48 with 6 |
+| Dividing by symbol leaves stragglers: about 210 s (190 to 235) against 175 s by parameter; no difference one at a time | **Wrong.** 163 against 169 s, and by symbol was 6% faster one at a time |
+| An eviction loses only the running tasks: 11, 34 and 100% for 72, 18 and 6 tasks | **Right.** 14, 36 and 100%, with one task run twice (below) |
+| 72 tasks take about 13% longer than 6 | **Wrong.** 53% longer |
+| Would surprise us: finished tasks running again; 6 at a time no faster than 3; 72 tasks losing more than 25% | **The first happened, once in 9 evictions, to one task.** The other two didn't |
+
+**Why there were no stragglers.** The files are listed busiest first, so the longest tasks started first and the short ones filled the gaps at the end. The model had assumed a random order. With the measured task sizes it gives 174 s busiest first and 191 s in random order. Dividing by symbol also loads each file once instead of 18 times, which is why it won one at a time.
+
+**Why short tasks cost more.** The prediction allowed 2 seconds a task. With 6 at a time, 4.2 seconds pass between one task ending and the next one starting in its place, and loading the data takes another 3.8. With those two figures the model gives 239, 167 and 151 s, within 3% of what was measured. The best task length for a job evicted every 6 hours becomes about 10 minutes, not 5.
+
+**One finished task ran again.** It ended 0.17 seconds before the eviction, and Kueue's eviction deleted its pod before the finish was recorded, so the Job ran it a second time. Tasks must therefore be safe to run twice. The harness counted that pod's first run as useful; it is now counted as lost, which raises that run's loss from 17 to 21%. Its `run.txt` keeps the old figure; `sweep.py --recompute <run>` gives the new one.
+
+**An eviction takes the whole Job.** Futures wanted 2 CPUs back and the sweep lost all 6, because Kueue admits or evicts a Job as one. The sweep then waited 45 seconds, until futures had finished, with 4 CPUs idle. That wait is most of what the eviction cost the 72-task sweep.
+
+**What this means.**
+- *For a researcher:* make tasks minutes long, keep each one's data loading small, start the longest first, and make them safe to run twice. Here 18 tasks finished soonest when evicted once.
+- *For Q1 to Q3:* the thrown-away work is right for one long job without checkpoints and too high for a sweep. That favours reclaim and preemption further. The simulated jobs also run at full speed however busy a node is, which real ones sharing a node don't.
+
+**What this doesn't show.** One eviction a run, within the first two minutes, on one node with the image and data already there. A real grid would pull both, which makes each task's overhead larger. The first by-symbol run with 6 at a time was 10% faster than its two repeats; the cause wasn't found.
+
+The runs are in `results/m5/`, all from commit `f6d8387`.
+
 ## Setup
 
 | Piece | What | Where |
@@ -350,6 +394,16 @@ make k1-down
 ```
 
 `make k1-run` takes `K1_TRACE`, `K1_CONFIGS`, `K1_SEEDS` and `K1_RESULTS` (defaults `q1`, `strict,borrow,reclaim`, `1,2,3` and `m3`; `make k1-compare` reads the same folder). For Q2: `make k1-run K1_TRACE=q2 K1_CONFIGS=baseline,priority,preempt,slice K1_RESULTS=m3-q2`. For Q3: `make k1-run K1_TRACE=q3 K1_CONFIGS=no-kueue,strict,reclaim,fairshare,afs K1_RESULTS=m3-q3` (about 20 min per run). It deletes all Jobs in the team namespaces first. Don't run `k1-verify` at the same time.
+
+**The real backtest** (K1-40) is in `backtest/`: `data.py` makes the data from a public Nasdaq day, `backtest.py` is one task of the sweep, and `sweep.py` runs and checks the 33 runs.
+
+```bash
+make k1-backtest-data    # streams the start of one ITCH day, keeps 18 symbols
+make k1-backtest-image   # image and data onto the kind worker; runs nothing
+make k1-backtest         # the runs, saved to results/m5/ (about 3 hours)
+```
+
+It uses real CPU, so stop every other cluster first; it refuses to start otherwise. `backtest/expected.json` holds the data's checksums and the sum every run's results must add up to.
 
 `K1_CPU_NODES` and `K1_GPU_NODES` resize the simulated grid (`make k1-nodes`); the quotas assume the defaults. `K1_CLUSTER` changes the cluster name. The scripts use a kubeconfig holding only the grid cluster, so they can't act on another cluster by accident.
 
@@ -418,6 +472,8 @@ To try the `Warn` case yourself, patch the binding to `Warn`, then put it back w
 - **KWOK sometimes writes a second, later finish time to a pod that has already completed.** Without Kueue, the harness times jobs from their pods, and three pods looked as if they had run for twice their run time, on nodes the scheduler had already given to other pods. The pod watch keeps a pod's first finish and records any later one (`pod_end_rewrites`); one of the four no-Kueue runs since had one.
 - **Kueue reports admission fair-sharing usage in nano-units** (`"4362310002n"`), which the quantity parser didn't handle; the first trial's LocalQueue watch died on it.
 - **Without Kueue, the default scheduler mostly starts the newest pods.** In a long queue the oldest pods are not next in line: with 3,000 or more pods started a run, three quarters were among the newest 3% waiting (Q3b at 3x). The scheduler's back-off is the likely cause, and the 60x time scale would exaggerate it.
+- **A task that finishes just as its Job is evicted can run again.** One did, having ended 0.17 s before the eviction (M5). A finish only counts once it is recorded.
+- **Kueue evicts a whole Job, however little quota is wanted back.** Reclaiming 2 CPUs stopped all 6 of a sweep's tasks, and it restarted only when all 6 fitted again (M5).
 - **Jobs outside Kueue need the KWOK toleration themselves.** Kueue's flavor adds it on admission, so the first no-Kueue trial's pods sat unscheduled.
 - **A busy laptop steps its clock more.** Q3's runs saw 20-30 clock steps each. In one batch of eight, the largest step in every run was 1.3-2 s and all eight failed `clock-steady`; two other kind clusters, which start on boot, were probably running. With them stopped, steps stayed under 1 s, often none. The laptop sleeping mid-run voided three more runs.
 - **KWOK nodes need an address the cluster can route to.** By default they got KWOK's own pod IP, and after a restart kindnet crashed on it and took the pod network down. `scripts/nodes.sh` gives them the Docker network's gateway instead.
