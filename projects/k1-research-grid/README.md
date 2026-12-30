@@ -114,7 +114,7 @@ Simulated jobs lose everything when evicted. To check that, a real parameter swe
 ## Caveats
 
 - **The jobs are invented.** They aren't from a real grid, and every simulated job takes whole nodes. A real grid's own history is the trace to replay before trusting these answers there.
-- **The recommended settings were never run together.** Q2 used strict quotas so that only the treatment of urgent work differed. Lending, reclaim and urgent eviction in one configuration is untested.
+- **The recommended settings were run together on one trace shape only.** Lending, reclaim and urgent eviction at once threw away 0.69 of what they do apart, added up, with no late urgent job ([details](EXPERIMENTS.md#all-together-lending-reclaim-and-urgent-eviction-at-once)). By seed that ran from 0.51 to 1.04, and only 3-hour jobs with urgent work at 4% of quota were tried.
 - **Three seeds per case.** Seeds often differ more than settings do, so comparisons are made seed by seed where possible, and single runs shouldn't be compared.
 - **No Kueue looks better than it would be.** KWOK runs each pod of a multi-node job as if it could work alone; a real one would hold its nodes idle until the rest arrive.
 - **No Kueue may also look worse,** because the 60 times faster clock exaggerates the default scheduler's delay before it retries a waiting pod. This wasn't tested.

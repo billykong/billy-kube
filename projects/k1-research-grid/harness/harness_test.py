@@ -255,6 +255,26 @@ class CombinedTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             combined.thrown_by([r], "InClusterQueue", 0, H)
 
+    def test_two_evictions_in_one_second_share_a_reason(self):
+        r = dict(job("e", "equities", 1, 0, (0, 1, "evicted"), (1, 1, "evicted"), (1, 2, "evicted"), (3, 4)),
+                 evicted_by=["InCohortReclamation"] * 2)
+        self.assertAlmostEqual(combined.thrown_by([r], "InCohortReclamation", 0, 4 * H), 64)
+        # With two kinds, there's no telling which one is missing.
+        r["evicted_by"] = ["InCohortReclamation", "InClusterQueue"]
+        with self.assertRaises(ValueError):
+            combined.thrown_by([r], "InCohortReclamation", 0, 4 * H)
+
+    def test_a_run_counts_if_it_passes_the_checks_it_failed(self):
+        header = {"params": {"time_scale": 60, "entitlement_cpu": {"b": 320}}, "config": {"expect": {"reclaim": True}}}
+        waits = job("z", "b", 10, 0.5, (1, 2))
+        evicted = job("e", "b", 1, 0, (0, 0.2, "evicted"), (0.7, 1))
+        failed = "check name=policy-reclaim-on-time result=fail late=1\nsummary result=fail\n"
+        self.assertTrue(combined.counts(failed, [waits, evicted], header))
+        self.assertFalse(combined.counts(failed, [waits], header))  # owed, and still late
+        self.assertFalse(combined.counts("check name=clock-steady result=fail\n" + failed, [waits, evicted], header))
+        self.assertFalse(combined.counts("", [waits, evicted], header))  # cut short
+        self.assertTrue(combined.counts("summary result=pass\n", [waits], header))
+
     def test_adds_up_only_seeds_with_all_three(self):
         thrown = {"lend": {1: 10, 2: 20}, "preempt": {1: 5, 2: 6}, "lend-preempt": {1: 12}, "priority": {1: 0}}
         self.assertEqual(combined.added_up(thrown), [(1, 15, 12)])
@@ -707,6 +727,14 @@ class CheckTest(unittest.TestCase):
         # can't both be owed; Kueue may start either first. Neither counts.
         pair = [job("p", "b", 6, 0.5, (0.6, 1)), job("q", "b", 6, 0.5, (1, 2))]
         self.assertEqual(checks.owed_waits(pair, ent), [])
+        # An earlier job of b's was evicted and is queued again: z may wait
+        # behind it. Once it has started again, it counts as held instead.
+        evicted = alone + [job("e", "b", 1, 0, (0, 0.2, "evicted"), (0.7, 1))]
+        self.assertEqual([r["id"] for _, r in checks.owed_waits(evicted, ent)], ["e"])
+        gone = alone + [job("e", "b", 1, 0, (0, 0.2, "evicted"))]
+        self.assertEqual([r["id"] for _, r in checks.owed_waits(gone, ent)], ["e"])
+        again = [job("z", "b", 9, 0.5, (0.6, 1)), job("e", "b", 1, 0, (0, 0.2, "evicted"), (0.3, 1))]
+        self.assertEqual([r["id"] for _, r in checks.owed_waits(again, ent)], ["z", "e"])
         # One that never started waits forever.
         never = [job("z", "b", 10, 0.5)]
         self.assertEqual(checks.owed_waits(never, ent)[0][0], float("inf"))
