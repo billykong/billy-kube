@@ -520,6 +520,8 @@ def recompute(run_dir):
         observed = json.loads((run_dir / "timeline.json").read_text())
         name, ok, detail = checks.borrowing_check(records, header["params"], header["config"]["expect"], observed)
         print("check name=%s result=%s %s" % (name, "pass" if ok else "fail", detail))
+    for name, ok, detail in checks.on_time_checks(records, header["params"], header["config"]["expect"]):
+        print("check name=%s result=%s %s" % (name, "pass" if ok else "fail", detail))
 
 
 def main():

@@ -1,0 +1,34 @@
+env date_utc=2026-12-30T03:42:47Z variant=k1-all-3h-u4-lend git_commit=908ed22 git_dirty=0 host=LAPTOP-6L0CUJUJ env_type=wsl2 kernel=5.15.167.4-microsoft-standard-WSL2 node_kernel=5.15.167.4-microsoft-standard-WSL2 cpu_model="AMD Ryzen 5 5600H with Radeon Graphics" cpus=8 smt=1 governor=unknown turbo=unknown host_hugepages_2m=0 kind=v0.33.0 context=kind-billy-kube-grid k8s=v1.37.0 cni=kindnet unknown
+run config=lend trace=all-3h-u4 seed=4 digest=7ad21562c941 jobs=433 time_scale=60 load_equities=1.5652 load_futures=0.4497 load_options=0.4092
+check name=observation-complete result=pass
+check name=all-jobs-finished result=pass finished=433/433
+check name=submitted-on-time result=pass max_lag_s=0.0 limit=2
+check name=clock-steady result=pass steps=0 largest_s=0.00 limit=1.0
+check name=grid-keeps-up result=pass overhead_p50_s=1.0 overhead_p99_s=2.0 limit=4
+check name=within-capacity result=pass peak_cpu=6400 peak_cpu_by_timestamps=6400 capacity=6400 over_capacity_s=0.000 stretches=0 unexplained=0
+check name=policy-unchanged-during-run result=pass
+check name=policy-borrowing result=pass expect=some peak_over_quota_cpu=1600 kueue_reported_cpu=1600 kueue_figure_off_by_s=0.00 limit=2.0 queue=equities at_s=335.3 cpu=2688
+check name=policy-evictions result=pass expect=any evictions=56 reasons=InCohortReclamation
+check name=policy-reclaim-on-time result=pass owed_jobs=158 late=0 worst_s=2.0 job=options-rush-0007 limit=4
+check name=policy-priorities result=pass expect=research:100,rush:100,urgent:1000 wrong=0
+check name=kueue-config-unchanged result=pass settings=none restarted=no
+metric name=queue_wait_h team=equities tier=research n=63 p50=0.0000 p99=2.7500 max=2.7500 mean=0.1907 kept_waiting=0.1587
+metric name=delay_h team=equities tier=research n=63 p50=0.0167 p99=3.9000 max=3.9000
+metric name=queue_wait_h team=equities tier=urgent n=34 p50=0.0000 p99=0.2500 max=0.2500 mean=0.0211 kept_waiting=0.0882
+metric name=delay_h team=equities tier=urgent n=34 p50=0.0167 p99=0.2667 max=0.2667
+metric name=queue_wait_h team=futures tier=research n=33 p50=0.0000 p99=2.6833 max=2.6833 mean=0.2263 kept_waiting=0.2121
+metric name=delay_h team=futures tier=research n=33 p50=0.0167 p99=2.7000 max=2.7000
+metric name=queue_wait_h team=futures tier=rush n=82 p50=0.0333 p99=3.2000 max=3.2000 mean=0.3591 kept_waiting=0.3171
+metric name=delay_h team=futures tier=rush n=82 p50=0.0500 p99=3.2333 max=3.2333
+metric name=queue_wait_h team=options tier=research n=31 p50=0.0000 p99=2.0833 max=2.0833 mean=0.1242 kept_waiting=0.0645
+metric name=delay_h team=options tier=research n=31 p50=0.0167 p99=2.1000 max=2.1000
+metric name=queue_wait_h team=options tier=rush n=62 p50=0.0000 p99=2.2667 max=2.2667 mean=0.2962 kept_waiting=0.2742
+metric name=delay_h team=options tier=rush n=62 p50=0.0333 p99=2.2833 max=2.2833
+metric name=reclaim_wait_h team=equities n=5 p50=0.0167 p99=0.7667 max=0.7667
+metric name=reclaim_wait_h team=futures n=53 p50=0.0333 p99=2.4000 max=2.4000
+metric name=reclaim_wait_h team=options n=41 p50=0.0167 p99=2.0833 max=2.0833
+metric name=share team=equities of_entitlement=1.1738 entitlement_met=0.9956 entitlement_met_worst_window=0.9744
+metric name=share team=futures of_entitlement=0.4496 entitlement_met=0.9486 entitlement_met_worst_window=0.9071
+metric name=share team=options of_entitlement=0.4376 entitlement_met=0.9474 entitlement_met_worst_window=0.9224
+metric name=grid utilisation=0.7174 jain_window_h=1.0000 jain_p50=1.0000 jain_min=0.9982 thrown_away_cpu_h=577.0667 evictions=53 reserved_idle_cpu_h=0.0000 partial_held_cpu_h=0.0000 jobs_completed=261
+summary result=pass

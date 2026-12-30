@@ -14,7 +14,8 @@
   ],
   "priority_classes": {
     "urgent": "pre-open-urgent",
-    "research": "research"
+    "research": "research",
+    "rush": "research"
   },
   "expect": {
     "borrowing": "none",
@@ -22,7 +23,8 @@
     "quota_binds": true,
     "priorities": {
       "urgent": 1000,
-      "research": 100
+      "research": 100,
+      "rush": 100
     }
   }
 }

@@ -7,6 +7,7 @@ Times are trace time unless a real time is named: a trace hour is a real minute 
 - **Q1, lending:** [strict quotas against borrowing](#first-look-strict-quotas-against-borrowing), [with reclaim](#with-reclaim-lenders-taking-their-quota-back), [ahead of a pre-open rush](#sweep-lending-ahead-of-a-pre-open-rush)
 - **Q2, urgent work:** [four ways to treat it](#one-trace-shape-four-ways-to-treat-urgent-work), [longer jobs, more urgent work](#q2-sweep-longer-research-jobs-more-urgent-work)
 - **Q3, the loud team:** [five configurations](#one-trace-shape-five-configurations), [the quiet team over its quota](#sweep-q3a-the-quiet-team-asks-for-more-than-its-quota), [the loud team submits faster](#sweep-q3b-the-loud-team-submits-faster)
+- **All together:** [lending, reclaim and urgent eviction at once](#all-together-lending-reclaim-and-urgent-eviction-at-once)
 - **The simulation:** [a real backtest](#the-real-backtest-do-the-simulated-jobs-behave-like-real-ones)
 
 ## Q1: should teams lend idle quota?
@@ -315,6 +316,76 @@ The trace is Q3's, with options submitting once, twice and three times as fast, 
 **What this doesn't show.** One grid, with a loud team that submits small, short jobs. A loud team with large or long jobs would hold borrowed nodes for longer, and wasn't tried.
 
 The runs are in `results/m4-q3b-{2x,3x}/`, all from commit `108c1c2`: 24 that passed, and one no-Kueue run at 3x that failed `submitted-on-time` and was rerun, which is kept there. The harness stalled for about 9 seconds in that run and submitted 45 of 4,879 jobs up to 2.9 s late, against a limit of 2 s; the cause wasn't found. What each team got is within 5 points of the rerun's.
+
+## All together: lending, reclaim and urgent eviction at once
+
+**Turn all of them on. Together they threw away 0.69 of what the two do apart, added up, and neither spoiled the other.** No urgent job was late, the rush waited no longer than with lending alone, and the grid did 10.5 points more useful work than with neither. The saving isn't the same every day: by seed the ratio ran from 0.51 to 1.04.
+
+| Average of five seeds, measured | `priority` | `preempt` | `lend` | `lend-preempt` |
+| --- | --- | --- | --- | --- |
+| Rush, mean wait | 0.24 h | 0.24 h | 0.21 h | 0.21 h |
+| Urgent jobs waiting over 6 min, of 154 | 75 (49%) | 0 | 15 (10%) | 0 |
+| Equities' research, mean delay | 1.8 h | 2.0 h | 0.5 h | 0.5 h |
+| Grid doing useful work | 67.6% | 66.1% | 78.5% | 78.1% |
+| Thrown away, CPU-hours | 0 | 641 | 890 | 1,059 |
+| ... by returning lenders | 0 | 0 | 890 | 751 |
+| ... by urgent jobs | 0 | 641 | 0 | 308 |
+
+| Thrown away, CPU-hours | Seed 1 | 2 | 3 | 4 | 5 | All |
+| --- | --- | --- | --- | --- | --- | --- |
+| The two apart, added up | 1,383 | 2,097 | 1,386 | 1,348 | 1,445 | 7,659 |
+| Together | 1,443 | 1,070 | 921 | 764 | 1,097 | 5,294 |
+| Together / apart | 1.04 | 0.51 | 0.66 | 0.57 | 0.76 | 0.69 |
+
+| Prediction | Result |
+| --- | --- |
+| Together 0.6 to 0.8 times the sum, and less in at least 4 of 5 seeds | **Right, just.** 0.69, and less in 4 of 5; seed 1 threw away 4% more |
+| No urgent job over 6 min; the rush within 0.05 h of lending alone | **Right.** None of 154, and the same mean wait to 0.01 h |
+| Lending alone cuts late urgent jobs from about half to about 1 in 10 | **Right.** 49% to 10% |
+| About 10 points more useful work than with neither | **Right.** 10.5 points |
+| Would surprise us: an urgent job evicted; more than the sum; the rush waiting longer than under strict quotas | **None on average.** Seed 1 did go over the sum |
+
+**Most of the saving is on the urgent side.** Lending halved what urgent work throws away (641 to 308), because equities often has room without evicting anyone. What returning lenders evict fell less (890 to 751).
+
+**Seed 1 ran twice, and one run says little.** Its first `lend-preempt` run failed (below) and threw away 1,308 CPU-hours; the rerun, with the same jobs, 1,443. With the first run instead, the overall ratio is 0.67 and seed 1's is 0.95. Read the five-seed total, not a single seed.
+
+**The model was close:** within 0.02 h on the rush's wait and 0.5 points on useful work in all four. It put thrown-away work 9% too high with everything on, and within 2% with either alone; on Q1's and Q2's runs it had been too low.
+
+The runs are in `results/m7-together/`, all from commit `908ed22`: 19 that passed and two `lend-preempt` runs that failed. Both failed `policy-reclaim-on-time` over one job, and in both the check was wrong: it didn't count evicted jobs of the same team queued ahead (see [Findings](HARNESS.md#findings)). Seed 5's passes with the check fixed, so it counts without a rerun; its `run.txt` keeps the old verdict. Seed 1's also had one urgent job start after 5 s against a limit of 4, which still fails, so it was rerun. The cause of that one wasn't found.
+
+### Setup and predictions
+
+*Written before any run.* Q1 recommends lending with reclaim, and Q2 recommends letting urgent work evict research. Q2's runs had strict quotas underneath, so the two were never on together. Both evict the same jobs, equities' research, so the question is whether the thrown-away work adds up, or whether one makes the other worse.
+
+The trace (`harness/traces/all-3h-u4.json`) joins two earlier ones, with the same jobs seed for seed: the pre-open rush with equities' 3-hour jobs, and Q2's urgent work at 4% of equities' quota. Equities borrows all day; futures and options are quiet, then both rush from hour 10 to 12. Two switches give four configurations:
+
+| | Urgent jobs only go first | Urgent jobs also evict research |
+| --- | --- | --- |
+| **Strict quotas** | `priority` | `preempt` |
+| **Lending with reclaim** | `lend` | `lend-preempt` |
+
+Five seeds each, 20 runs. A `lend-preempt` run counts only if both kinds of eviction happened in it (`every_reason`).
+
+**Who gets evicted,** from Kueue v0.20.7's source: a returning lender evicts equities' research before its urgent jobs, and the newest first. An urgent job may evict its own team's research even while the team is over its quota.
+
+**Predictions.** The figures are from a queue model that follows those rules, on the same five seeds. On Q1's and Q2's saved runs at 3 hours it matched waits and grid use well, and put thrown-away work 6 to 16% too low, so expect the real figures to be higher.
+
+| Average of five seeds, predicted | `priority` | `preempt` | `lend` | `lend-preempt` |
+| --- | --- | --- | --- | --- |
+| Rush, mean wait | 0.25 h | 0.25 h | 0.20 h | 0.21 h |
+| Urgent jobs waiting over 6 min | 53% | 0% | 9% | 0% |
+| Equities' research, mean delay | 1.7 h | 1.9 h | 0.5 h | 0.5 h |
+| Grid doing useful work | 68.0% | 66.6% | 78.9% | 78.3% |
+| Thrown away, CPU-hours | 0 | 632 | 903 | 1,154 |
+
+1. **The costs don't add up.** Together they throw away 0.6 to 0.8 times the two apart, added up, and less than that sum in at least 4 of 5 seeds. With lending on, equities has spare room most of the day, so most urgent jobs evict nobody.
+2. **Neither spoils the other.** No urgent job waits over 6 minutes, and the rush's mean wait is within 0.05 h of lending alone.
+3. **Lending alone nearly fixes urgent work, but not quite.** Late urgent jobs fall from about half to about 1 in 10; the rest need eviction.
+4. **Turning everything on is worth it.** Even after leaving out the thrown-away work, the grid does about 10 points more useful work than with neither.
+
+**Would surprise us:** an urgent job being evicted; the two together throwing away more than the sum; the rush waiting longer with everything on than under strict quotas, on the average of five seeds.
+
+`python3 harness/combined.py <results dir>` gives these figures for the saved runs.
 
 ## The real backtest: do the simulated jobs behave like real ones?
 

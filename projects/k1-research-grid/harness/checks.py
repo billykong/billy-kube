@@ -17,6 +17,8 @@ configuration file says what to expect (see configs/*.json):
   eviction_reason  if set, every eviction must have this reason (for
               example InCohortReclamation: a lender taking back its quota),
               or one of these reasons, if a list.
+  every_reason  true: each reason in that list must also have occurred, so a
+              run of two kinds of eviction together really had both.
   fair_sharing  true: Kueue reported a weighted share above 0 for some
               ClusterQueue, so fair sharing was on and somebody borrowed.
   admission_fair_sharing  true: Kueue reported consumed CPU for every
@@ -214,14 +216,24 @@ def peaks(records, entitlements):
     return {"over_quota": over, "grid": grid_peak, "blocked_h": blocked_s / 3600}
 
 
+def waiting(record, at):
+    """Whether the job is queued at that moment: submitted and not yet
+    started, or evicted and not yet started again."""
+    if record["submitted"] is None or record["submitted"] > at:
+        return False
+    started = [i for i in record["intervals"] if i[0] <= at]
+    return not started or (started[-1][2] == "evicted" and started[-1][1] <= at)
+
+
 def owed_waits(records, entitlements, tier=None):
     """[(wait in trace seconds, record)] for each job that fitted in its
     team's own quota when it was submitted: the CPU the team held, plus its
-    other jobs submitted by then and not yet started, plus this one, came to
-    no more than the team's quota. With tier, only that tier's jobs count,
-    held or queued, and entitlements is the capacity the tier is promised. Counting the team's queued jobs, even
-    ones submitted at the same moment, leaves out jobs that may rightly wait
-    behind their own team's. A job that never started waits forever."""
+    other jobs queued by then (see waiting), plus this one, came to no more
+    than the team's quota. With tier, only that tier's jobs count, held or
+    queued, and entitlements is the capacity the tier is promised. Counting
+    the team's queued jobs, even ones submitted at the same moment or evicted
+    earlier, leaves out jobs that may rightly wait behind their own team's.
+    A job that never started waits forever."""
     records = [r for r in records if tier is None or r["tier"] == tier]
     changes = {team: sorted(c for r in records if r["team"] == team for c in quota_changes(r)) for team in entitlements}
     started = {r["id"]: r["intervals"][0][0] if r["intervals"] else float("inf") for r in records}
@@ -231,8 +243,7 @@ def owed_waits(records, entitlements, tier=None):
         if s is None or team not in entitlements:
             continue
         held = sum(delta for t, delta in changes[team] if t <= s)
-        queued = sum(cpu(q) for q in records if q is not r and q["team"] == team
-                     and q["submitted"] is not None and q["submitted"] <= s < started[q["id"]])
+        queued = sum(cpu(q) for q in records if q is not r and q["team"] == team and waiting(q, s))
         if held + queued + cpu(r) <= entitlements[team]:
             out.append((started[r["id"]] - s, r))
     return out
@@ -247,6 +258,27 @@ def peak_held(records, team, tier):
         held += delta
         peak = max(peak, held)
     return peak
+
+
+def on_time_checks(records, params, expect):
+    """The checks that owed jobs start on time (see owed_waits). They need
+    only the records, so a saved run can be judged again."""
+    scale, entitlements, out = params["time_scale"], params["entitlement_cpu"], []
+    if expect.get("reclaim"):
+        owed = owed_waits(records, entitlements)
+        late = [w for w, _ in owed if w / scale > MAX_RECLAIM_S]
+        wait, worst = max(owed, key=lambda o: o[0], default=(0, {"id": "none"}))
+        out.append(("policy-reclaim-on-time", not late, "owed_jobs=%d late=%d worst_s=%.1f job=%s limit=%d" % (
+            len(owed), len(late), wait / scale, worst["id"], MAX_RECLAIM_S)))
+    if expect.get("urgent_on_time"):
+        u = expect["urgent_on_time"]
+        owed = owed_waits(records, u["capacity_cpu"], u["tier"])
+        late = [w for w, _ in owed if w / scale > MAX_RECLAIM_S]
+        wait, worst = max(owed, key=lambda o: o[0], default=(0, {"id": "none"}))
+        out.append(("policy-urgent-on-time", bool(owed) and not late,
+                    "tier=%s owed_jobs=%d late=%d worst_s=%.1f job=%s limit=%d" % (
+                        u["tier"], len(owed), len(late), wait / scale, worst["id"], MAX_RECLAIM_S)))
+    return out
 
 
 def check_run(records, params, expect, observed, spec_unchanged, observed_fully):
@@ -307,23 +339,12 @@ def check_run(records, params, expect, observed, spec_unchanged, observed_fully)
     allowed = expect.get("eviction_reason")
     allowed = [allowed] if isinstance(allowed, str) else allowed
     right_reason = allowed is None or set(reasons) <= set(allowed)
+    if expect.get("every_reason"):
+        right_reason = set(reasons) == set(allowed)
     count_ok = expect["evictions"] == "any" or (evictions > 0) == (expect["evictions"] == "some")
     out.append(("policy-evictions", count_ok and right_reason,
                 "expect=%s evictions=%d reasons=%s" % (expect["evictions"], evictions, ",".join(reasons) or "none")))
-    if expect.get("reclaim"):
-        owed = owed_waits(records, entitlements)
-        late = [w for w, _ in owed if w / scale > MAX_RECLAIM_S]
-        wait, worst = max(owed, key=lambda o: o[0], default=(0, {"id": "none"}))
-        out.append(("policy-reclaim-on-time", not late, "owed_jobs=%d late=%d worst_s=%.1f job=%s limit=%d" % (
-            len(owed), len(late), wait / scale, worst["id"], MAX_RECLAIM_S)))
-    if expect.get("urgent_on_time"):
-        u = expect["urgent_on_time"]
-        owed = owed_waits(records, u["capacity_cpu"], u["tier"])
-        late = [w for w, _ in owed if w / scale > MAX_RECLAIM_S]
-        wait, worst = max(owed, key=lambda o: o[0], default=(0, {"id": "none"}))
-        out.append(("policy-urgent-on-time", bool(owed) and not late,
-                    "tier=%s owed_jobs=%d late=%d worst_s=%.1f job=%s limit=%d" % (
-                        u["tier"], len(owed), len(late), wait / scale, worst["id"], MAX_RECLAIM_S)))
+    out += on_time_checks(records, params, expect)
     if expect.get("tier_cap"):
         c = expect["tier_cap"]
         top = peak_held(records, c["team"], c["tier"])

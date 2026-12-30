@@ -1,0 +1,41 @@
+{
+  "about": "All together: lending with reclaim, and urgent jobs may evict their own team's research (withinClusterQueue: LowerPriority).",
+  "patch": [
+    {
+      "op": "replace",
+      "path": "/spec/preemption/reclaimWithinCohort",
+      "value": "Any"
+    },
+    {
+      "op": "replace",
+      "path": "/spec/preemption/withinClusterQueue",
+      "value": "LowerPriority"
+    }
+  ],
+  "priority_classes": {
+    "urgent": "pre-open-urgent",
+    "research": "research",
+    "rush": "research"
+  },
+  "expect": {
+    "borrowing": "some",
+    "evictions": "some",
+    "eviction_reason": [
+      "InCohortReclamation",
+      "InClusterQueue"
+    ],
+    "every_reason": true,
+    "reclaim": true,
+    "priorities": {
+      "urgent": 1000,
+      "research": 100,
+      "rush": 100
+    },
+    "urgent_on_time": {
+      "tier": "urgent",
+      "capacity_cpu": {
+        "equities": 2400
+      }
+    }
+  }
+}

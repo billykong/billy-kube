@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 import checks
+import combined
 import compare
 import metrics
 import observe
@@ -230,6 +231,76 @@ class RushTest(unittest.TestCase):
         self.assertAlmostEqual(got["useful_utilisation"], (64 * 3 + 64 * 2 - 64) / (128 * 4))
 
 
+class CombinedTest(unittest.TestCase):
+    def test_splits_thrown_away_work_by_who_took_the_room(self):
+        # 256 CPU for 4 h. Research (2 nodes) loses 1 h to a lender, then half an hour to urgent work.
+        records = [
+            dict(job("e", "equities", 2, 0, (0, 1, "evicted"), (1, 1.5, "evicted"), (2, 4)),
+                 evicted_by=["InCohortReclamation", "InClusterQueue"]),
+            dict(job("u", "equities", 1, 1.5, (1.5, 2), tier="urgent"), evicted_by=[]),
+            dict(job("v", "equities", 1, 1.5, (2, 3), tier="urgent"), evicted_by=[]),
+            dict(job("f", "futures", 2, 1, (1, 2), tier="rush"), evicted_by=[]),
+        ]
+        got = combined.combined(records, 256, 0, 4 * H)
+        self.assertAlmostEqual(got["by_lenders_cpu_h"], 64)
+        self.assertAlmostEqual(got["by_urgent_cpu_h"], 32)
+        self.assertAlmostEqual(got["thrown_away_cpu_h"], 96)
+        self.assertEqual((got["urgent_jobs"], got["urgent_late"], got["urgent_evicted"]), (2, 1, 0))
+        self.assertAlmostEqual(got["urgent_max_wait_h"], 0.5)
+        self.assertAlmostEqual(got["research_delay_h"], 2)
+        self.assertAlmostEqual(got["useful_utilisation"], (128 + 16 + 32 + 64) / (256 * 4))
+
+    def test_an_eviction_without_a_reason_is_an_error(self):
+        r = dict(job("e", "equities", 1, 0, (0, 1, "evicted"), (1, 2)), evicted_by=[])
+        with self.assertRaises(ValueError):
+            combined.thrown_by([r], "InClusterQueue", 0, H)
+
+    def test_two_evictions_in_one_second_share_a_reason(self):
+        r = dict(job("e", "equities", 1, 0, (0, 1, "evicted"), (1, 1, "evicted"), (1, 2, "evicted"), (3, 4)),
+                 evicted_by=["InCohortReclamation"] * 2)
+        self.assertAlmostEqual(combined.thrown_by([r], "InCohortReclamation", 0, 4 * H), 64)
+        # With two kinds, there's no telling which one is missing.
+        r["evicted_by"] = ["InCohortReclamation", "InClusterQueue"]
+        with self.assertRaises(ValueError):
+            combined.thrown_by([r], "InCohortReclamation", 0, 4 * H)
+
+    def test_a_run_counts_if_it_passes_the_checks_it_failed(self):
+        header = {"params": {"time_scale": 60, "entitlement_cpu": {"b": 320}}, "config": {"expect": {"reclaim": True}}}
+        waits = job("z", "b", 10, 0.5, (1, 2))
+        evicted = job("e", "b", 1, 0, (0, 0.2, "evicted"), (0.7, 1))
+        failed = "check name=policy-reclaim-on-time result=fail late=1\nsummary result=fail\n"
+        self.assertTrue(combined.counts(failed, [waits, evicted], header))
+        self.assertFalse(combined.counts(failed, [waits], header))  # owed, and still late
+        self.assertFalse(combined.counts("check name=clock-steady result=fail\n" + failed, [waits, evicted], header))
+        self.assertFalse(combined.counts("", [waits, evicted], header))  # cut short
+        self.assertTrue(combined.counts("summary result=pass\n", [waits], header))
+
+    def test_adds_up_only_seeds_with_all_three(self):
+        thrown = {"lend": {1: 10, 2: 20}, "preempt": {1: 5, 2: 6}, "lend-preempt": {1: 12}, "priority": {1: 0}}
+        self.assertEqual(combined.added_up(thrown), [(1, 15, 12)])
+
+
+class CombinedTraceTest(unittest.TestCase):
+    def test_same_jobs_as_the_two_sweeps_it_joins(self):
+        def jobs(name, keep):
+            params = json.loads((HERE / ("traces/%s.json" % name)).read_text())
+            return [j for j in tracegen.generate(params, seed) if keep(j)]
+        urgent = lambda j: j["tier"] == "urgent"
+        for seed in (1, 5):
+            self.assertEqual(jobs("all-3h-u4", urgent), jobs("q2-3h-u4", urgent))
+            self.assertEqual(jobs("all-3h-u4", lambda j: not urgent(j)), jobs("q1-rush-3h", lambda j: True))
+
+    def test_the_four_configurations_differ_by_two_switches(self):
+        c = {n: json.loads((HERE / ("configs/%s.json" % n)).read_text()) for n in ("priority", "preempt", "lend", "lend-preempt")}
+        self.assertEqual(len({json.dumps(x["priority_classes"], sort_keys=True) for x in c.values()}), 1)
+        on = lambda n: {p["path"].split("/")[-1]: p["value"] for p in c[n]["patch"]}
+        quota = {"borrowingLimit": "0"}
+        self.assertEqual(on("priority"), quota)
+        self.assertEqual(on("preempt"), dict(quota, withinClusterQueue="LowerPriority"))
+        self.assertEqual(on("lend"), {"reclaimWithinCohort": "Any"})
+        self.assertEqual(on("lend-preempt"), {"reclaimWithinCohort": "Any", "withinClusterQueue": "LowerPriority"})
+
+
 class ObserveTest(unittest.TestCase):
     T0 = observe.epoch("2026-01-01T10:00:00Z")
 
@@ -426,6 +497,17 @@ class CheckTest(unittest.TestCase):
         self.assertTrue(reasons(expect["eviction_reason"]))
         self.assertFalse(reasons(["InCohortReclamation"]))
         self.assertFalse(reasons("InClusterQueue"))
+
+    def test_every_reason_must_occur_if_asked(self):
+        def ok(*why):
+            run_ = [dict(job("x", "a", 10, 0, *[(i, i + 1, "evicted") for i in range(len(why))], (len(why), 9)), evicted_by=list(why)),
+                    job("y", "b", 5, 0, (0, 9))]
+            expect = {"borrowing": "some", "evictions": "some", "every_reason": True,
+                      "eviction_reason": ["InClusterQueue", "InCohortReclamation"]}
+            return {n: ok for n, ok, _ in checks.check_run(run_, self.PARAMS, expect, self.observed(run_), True, True)}["policy-evictions"]
+        self.assertTrue(ok("InCohortReclamation", "InClusterQueue"))
+        self.assertFalse(ok("InCohortReclamation"))
+        self.assertFalse(ok("InCohortReclamation", "InClusterQueue", "PodsReadyTimeout"))
 
     def test_fair_sharing_must_show_in_kueue(self):
         expect = dict(self.BORROW, fair_sharing=True)
@@ -645,6 +727,14 @@ class CheckTest(unittest.TestCase):
         # can't both be owed; Kueue may start either first. Neither counts.
         pair = [job("p", "b", 6, 0.5, (0.6, 1)), job("q", "b", 6, 0.5, (1, 2))]
         self.assertEqual(checks.owed_waits(pair, ent), [])
+        # An earlier job of b's was evicted and is queued again: z may wait
+        # behind it. Once it has started again, it counts as held instead.
+        evicted = alone + [job("e", "b", 1, 0, (0, 0.2, "evicted"), (0.7, 1))]
+        self.assertEqual([r["id"] for _, r in checks.owed_waits(evicted, ent)], ["e"])
+        gone = alone + [job("e", "b", 1, 0, (0, 0.2, "evicted"))]
+        self.assertEqual([r["id"] for _, r in checks.owed_waits(gone, ent)], ["e"])
+        again = [job("z", "b", 9, 0.5, (0.6, 1)), job("e", "b", 1, 0, (0, 0.2, "evicted"), (0.3, 1))]
+        self.assertEqual([r["id"] for _, r in checks.owed_waits(again, ent)], ["z", "e"])
         # One that never started waits forever.
         never = [job("z", "b", 10, 0.5)]
         self.assertEqual(checks.owed_waits(never, ent)[0][0], float("inf"))
